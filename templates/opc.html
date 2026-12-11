@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}OPC UA Server{% endblock %}
+{% block content %}
+<h3 class="mb-3">OPC UA Server</h3>
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Status</span>
+        {% if opc_status.running %}<span class="badge bg-success">Running</span>{% else %}<span class="badge bg-secondary">Stopped</span>{% endif %}
+    </div>
+    <div class="card-body small">
+        <div>Endpoint: <span class="mono">{{ opc_status.endpoint or '-' }}</span></div>
+        <div>Client writes queued: {{ opc_status.writes_queued }} &middot; rejected: {{ opc_status.writes_rejected }}</div>
+        {% if opc_status.error %}<div class="text-danger mt-1">{{ opc_status.error }}</div>{% endif %}
+        {% if not cfg.opc.username %}
+        <div class="alert alert-warning mt-3 mb-0">No OPC username is set: clients connect anonymously and can only <strong>read</strong>.
+            Set a username and password to allow writes through OPC.</div>
+        {% endif %}
+    </div>
+</div>
+<div class="card">
+    <div class="card-header">Settings</div>
+    <div class="card-body">
+        <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="row g-3">
+                <div class="col-md-3 d-flex align-items-center"><div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="enabled" name="enabled" {% if cfg.opc.enabled %}checked{% endif %}>
+                    <label class="form-check-label" for="enabled">Enable OPC UA server</label></div></div>
+                <div class="col-md-3"><label class="form-label" for="host">Listen address</label>
+                    <input class="form-control" id="host" name="host" value="{{ cfg.opc.host }}"></div>
+                <div class="col-md-2"><label class="form-label" for="port">Port</label>
+                    <input class="form-control" id="port" name="port" type="number" min="1" max="65535" value="{{ cfg.opc.port }}"></div>
+                <div class="col-md-4"><label class="form-label" for="path">Endpoint path</label>
+                    <input class="form-control" id="path" name="path" value="{{ cfg.opc.path }}"></div>
+                <div class="col-md-6"><label class="form-label" for="server_name">Server name</label>
+                    <input class="form-control" id="server_name" name="server_name" value="{{ cfg.opc.server_name }}"></div>
+                <div class="col-md-6 d-flex align-items-center"><div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="allow_writes" name="allow_writes" {% if cfg.opc.allow_writes %}checked{% endif %}>
+                    <label class="form-check-label" for="allow_writes">Allow OPC clients to write Setpoints</label></div></div>
+                <div class="col-md-6"><label class="form-label" for="username">OPC username</label>
+                    <input class="form-control" id="username" name="username" value="{{ cfg.opc.username }}" autocomplete="off"></div>
+                <div class="col-md-6"><label class="form-label" for="password">OPC password</label>
+                    <input class="form-control" id="password" name="password" type="password" autocomplete="new-password"
+                           placeholder="{{ 'stored - leave empty to keep' if cfg.opc.password else 'not set' }}">
+                    {% if cfg.opc.username %}<div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="clear_credentials" name="clear_credentials">
+                        <label class="form-check-label small" for="clear_credentials">Remove login (anonymous, read-only)</label></div>{% endif %}</div>
+            </div>
+            <button class="btn btn-primary mt-4" type="submit"><i class="bi bi-save"></i> Save and restart server</button>
+        </form>
+    </div>
+</div>
+<div class="card">
+    <div class="card-header">Address space</div>
+    <div class="card-body small">
+        <pre class="bg-light p-3 mb-3">Objects / FlxinRC
+  DatabaseConnected                      ns=2;s=rc.DatabaseConnected
+  &lt;Logger name&gt;                          ns=2;s=&lt;gateway id&gt;
+    GatewayId, Online, LastSeen, Points  ns=2;s=&lt;gateway id&gt;.Online ...
+    &lt;Device name&gt;
+      &lt;point name&gt;_&lt;point id&gt;
+        Value        read-only            ns=2;s=&lt;gateway id&gt;.&lt;point id&gt;.Value
+        Timestamp    read-only            ns=2;s=&lt;gateway id&gt;.&lt;point id&gt;.Timestamp
+        Setpoint     writable points      ns=2;s=&lt;gateway id&gt;.&lt;point id&gt;.Setpoint
+        WriteStatus  writable points      ns=2;s=&lt;gateway id&gt;.&lt;point id&gt;.WriteStatus</pre>
+        {% if sample %}
+        <p class="mb-2">Example: <strong>{{ sample.logger_name }} / {{ sample.device_name }} / {{ sample.point_name }}</strong> is read at
+            <span class="mono">ns=2;s={{ sample.gateway_id }}.{{ sample.point_id }}.Value</span>{% if sample.writable %} and written at
+            <span class="mono">ns=2;s={{ sample.gateway_id }}.{{ sample.point_id }}.Setpoint</span>{% endif %}.</p>
+        {% endif %}
+        <p class="mb-0">Writing a Setpoint is checked at once: the client gets <code>BadNotWritable</code>, <code>BadOutOfRange</code>,
+            <code>BadNoCommunication</code> (logger offline) or <code>BadUserAccessDenied</code> (anonymous) when it is refused.
+            Accepted values are sent to the logger, which applies them at its next heartbeat; <em>WriteStatus</em> then shows
+            <code>OK</code> or <code>FAILED: reason</code>. The namespace index is usually 2; check it in your client if not.</p>
+    </div>
+</div>
+{% endblock %}

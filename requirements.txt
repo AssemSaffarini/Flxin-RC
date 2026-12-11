@@ -1,0 +1,10 @@
+Flask==3.0.0
+Werkzeug>=3.0
+Flask-SQLAlchemy==3.0.5
+Flask-Login==0.6.3
+Flask-WTF==1.2.1
+SQLAlchemy==2.0.23
+psycopg[binary]==3.3.3
+opcua==0.98.13
+cryptography>=42.0
+waitress>=3.0

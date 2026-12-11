@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Users{% endblock %}
+{% block content %}
+<h3 class="mb-3">Users</h3>
+<div class="card">
+    <div class="card-header">Add user</div>
+    <div class="card-body">
+        <form method="POST" class="row g-2 align-items-end">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="add">
+            <div class="col-md-4"><label class="form-label" for="username">Username</label>
+                <input class="form-control" id="username" name="username" required pattern="[A-Za-z0-9_.\-]{3,40}" autocomplete="off"></div>
+            <div class="col-md-3"><label class="form-label" for="password">Password</label>
+                <input class="form-control" id="password" name="password" type="password" minlength="6" required autocomplete="new-password"></div>
+            <div class="col-md-3"><label class="form-label" for="role">Role</label>
+                <select class="form-select" id="role" name="role">
+                    <option value="viewer">Viewer - monitor only</option>
+                    <option value="operator">Operator - monitor and write values</option>
+                    <option value="admin">Admin - everything</option>
+                </select></div>
+            <div class="col-md-2"><button class="btn btn-dark w-100" type="submit">Add</button></div>
+        </form>
+    </div>
+</div>
+<div class="card">
+    <table class="table align-middle mb-0">
+        <thead><tr><th>Username</th><th>Role</th><th>Created</th><th>Reset password</th><th></th></tr></thead>
+        <tbody>
+        {% for u in users %}
+        <tr>
+            <td class="fw-semibold">{{ u.username }}{% if u.must_change_password %} <span class="badge bg-warning text-dark">must change password</span>{% endif %}</td>
+            <td>{{ u.role }}</td>
+            <td class="small text-muted">{{ u.created_at.strftime('%Y-%m-%d') if u.created_at else '' }}</td>
+            <td>
+                <form method="POST" class="d-flex gap-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="action" value="reset"><input type="hidden" name="user_id" value="{{ u.id }}">
+                    <input class="form-control form-control-sm" name="password" type="password" minlength="6" placeholder="new password" required autocomplete="new-password" aria-label="New password for {{ u.username }}">
+                    <button class="btn btn-sm btn-outline-secondary" type="submit">Reset</button>
+                </form>
+            </td>
+            <td class="text-end">
+                {% if u.id != current_user.id %}
+                <form method="POST" onsubmit="return confirm('Delete user {{ u.username }}?');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="action" value="delete"><input type="hidden" name="user_id" value="{{ u.id }}">
+                    <button class="btn btn-sm btn-outline-danger" type="submit"><i class="bi bi-trash"></i></button>
+                </form>
+                {% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

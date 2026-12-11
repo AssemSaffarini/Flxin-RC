@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}{{ lg.name }}{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-start mb-3">
+    <div>
+        <a href="{{ url_for('dashboard') }}" class="small text-decoration-none"><i class="bi bi-arrow-left"></i> Loggers</a>
+        <h3 class="mb-0 mt-1"><span id="lg-dot" class="dot dot-unk"></span><span id="lg-name">{{ lg.name }}</span></h3>
+        <div class="text-muted">Gateway ID <span class="mono">{{ gateway_id }}</span>{% if lg.description %} &middot; {{ lg.description }}{% endif %}</div>
+    </div>
+    {% if current_user.role == 'admin' %}
+    <div>
+        <button class="btn btn-outline-secondary btn-sm" data-bs-toggle="modal" data-bs-target="#editModal"><i class="bi bi-pencil"></i> Edit</button>
+        <button class="btn btn-outline-danger btn-sm" data-bs-toggle="modal" data-bs-target="#deleteModal"><i class="bi bi-trash"></i> Remove</button>
+    </div>
+    {% endif %}
+</div>
+
+<div class="row g-3 mb-2">
+    <div class="col-md-3"><div class="card h-100"><div class="card-body"><div class="stat-label">Status</div><div class="fw-semibold fs-5" id="i-status">-</div><div class="small text-muted" id="i-status2"></div></div></div></div>
+    <div class="col-md-3"><div class="card h-100"><div class="card-body"><div class="stat-label">Last sent (heartbeat)</div><div class="fw-semibold" id="i-seen">-</div><div class="small text-muted" id="i-seen2"></div></div></div></div>
+    <div class="col-md-3"><div class="card h-100"><div class="card-body"><div class="stat-label">Last data</div><div class="fw-semibold" id="i-data">-</div><div class="small text-muted">newest reading</div></div></div></div>
+    <div class="col-md-3"><div class="card h-100"><div class="card-body"><div class="stat-label">Last received (write)</div><div class="fw-semibold" id="i-write">-</div><div class="small text-muted" id="i-pending"></div></div></div></div>
+</div>
+
+<div class="card">
+    <div class="card-header d-flex justify-content-between"><span>Points</span>
+        <span class="small text-muted fw-normal">Refreshed <span id="refreshed">-</span></span></div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead><tr><th>Device</th><th>Point</th><th>ID</th><th>Register</th><th>Type</th><th class="text-end">Value</th>
+                <th>Reading time</th><th>OPC address</th><th>Write status</th><th></th></tr></thead>
+            <tbody id="point-rows"><tr><td colspan="10" class="text-center text-muted py-4">Loading...</td></tr></tbody>
+        </table>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header d-flex justify-content-between"><span>Recent events</span>
+        <a class="small fw-normal" href="{{ url_for('events', gateway_id=gateway_id) }}">All events</a></div>
+    <div class="table-responsive" style="max-height: 320px;">
+        <table class="table table-sm mb-0"><tbody id="event-rows">
+        {% for e in events %}
+        <tr><td class="text-nowrap small text-muted">{{ e.ts.strftime('%Y-%m-%d %H:%M:%S') }}</td>
+            <td class="small lvl-{{ e.level }}">{{ e.level }}</td><td class="small">{{ e.category }}</td>
+            <td class="small">{{ e.message }}{% if e.username %} <span class="text-muted">({{ e.username }})</span>{% endif %}</td></tr>
+        {% else %}
+        <tr class="no-events"><td class="text-muted small">No events yet</td></tr>
+        {% endfor %}
+        </tbody></table>
+    </div>
+</div>
+
+{% if current_user.can_write %}
+<div class="modal fade" id="writeModal" tabindex="-1">
+    <div class="modal-dialog"><div class="modal-content">
+        <div class="modal-header"><h5 class="modal-title">Write value</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+            <p class="mb-1 fw-semibold" id="w-label"></p>
+            <p class="small text-muted">Current value: <span id="w-current"></span>. The logger applies the value at its next
+                heartbeat, writes it to the device and reports the result in Write status.</p>
+            <div id="w-num"><label class="form-label" for="w-value">New value</label>
+                <input class="form-control" type="number" step="any" id="w-value"></div>
+            <div id="w-bool" class="d-none"><label class="form-label" for="w-boolval">New value</label>
+                <select class="form-select" id="w-boolval"><option value="1">ON / 1</option><option value="0">OFF / 0</option></select></div>
+            <div id="w-result" class="mt-3"></div>
+        </div>
+        <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+            <button class="btn btn-warning" id="w-send"><i class="bi bi-send"></i> Send to logger</button></div>
+    </div></div>
+</div>
+{% endif %}
+
+{% if current_user.role == 'admin' %}
+<div class="modal fade" id="editModal" tabindex="-1"><div class="modal-dialog">
+    <form class="modal-content" method="POST" action="{{ url_for('edit_logger', gateway_id=gateway_id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="modal-header"><h5 class="modal-title">Edit logger</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+            {% if not lg.registered %}<div class="alert alert-warning small">This logger is not registered. Register it from the Loggers page.</div>{% endif %}
+            <div class="mb-3"><label class="form-label" for="e-name">Name</label><input class="form-control" id="e-name" name="name" value="{{ lg.name }}" maxlength="255"></div>
+            <div class="mb-3"><label class="form-label" for="e-desc">Description</label><input class="form-control" id="e-desc" name="description" value="{{ lg.description }}" maxlength="255"></div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button class="btn btn-dark" type="submit" {% if not lg.registered %}disabled{% endif %}>Save</button></div>
+    </form>
+</div></div>
+<div class="modal fade" id="deleteModal" tabindex="-1"><div class="modal-dialog">
+    <form class="modal-content" method="POST" action="{{ url_for('delete_logger', gateway_id=gateway_id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="modal-header"><h5 class="modal-title">Remove logger</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+            <p>Unregister <strong>{{ lg.name }}</strong>? It will no longer be allowed to sync with this database.</p>
+            <div class="form-check"><input class="form-check-input" type="checkbox" id="purge" name="purge">
+                <label class="form-check-label" for="purge">Also delete its live values and heartbeat rows</label></div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button class="btn btn-danger" type="submit">Remove</button></div>
+    </form>
+</div></div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+const GID = {{ gateway_id|tojson }};
+const CAN_WRITE = {{ 'true' if current_user.can_write else 'false' }};
+let points = {}, lastEventId = {{ events[0].id if events else 0 }};
+
+function statusClass(s) {
+    if (!s) return 'text-muted';
+    if (s.startsWith('OK')) return 'text-success';
+    if (s.startsWith('PENDING')) return 'text-warning';
+    return 'text-danger';
+}
+function refresh() {
+    fetch('/api/loggers/' + encodeURIComponent(GID) + '/points').then(r => r.json()).then(d => {
+        setNavStatus(d.db, null);
+        const l = d.logger, dbOk = d.db.connected;
+        document.getElementById('refreshed').textContent = d.refreshed_at || '-';
+        if (l) {
+            const on = l.online && dbOk && !l.db_unreachable;
+            document.getElementById('lg-dot').className = 'dot ' + (!dbOk ? 'dot-unk' : on ? 'dot-on' : 'dot-off');
+            document.getElementById('i-status').innerHTML = !dbOk ? '<span class="text-muted">Database offline</span>' :
+                !l.registered ? '<span class="text-muted">Not registered</span>' :
+                on ? '<span class="text-success">Online</span>' : '<span class="text-danger">Offline</span>';
+            document.getElementById('i-status2').textContent = l.status ? 'Logger reports: ' + l.status : '';
+            document.getElementById('i-seen').textContent = l.last_seen || 'never';
+            document.getElementById('i-seen2').textContent = (l.last_seen_ago != null ? ago(l.last_seen_ago) + ' · ' : '') +
+                'heartbeat ' + l.interval + ' s, offline after ' + l.offline_after + ' s';
+            document.getElementById('i-data').textContent = l.last_data || '-';
+            document.getElementById('i-write').textContent = l.last_write || '-';
+            document.getElementById('i-pending').textContent = l.pending_writes + ' pending';
+        }
+        points = {};
+        const rows = d.points.map(p => {
+            points[p.point_id] = p;
+            const val = p.is_bool && p.value != null ? (p.value ? 'ON (1)' : 'OFF (0)') : fmtVal(p.value);
+            const pend = p.rc_write ? ' <span class="badge bg-warning text-dark" title="Sent, waiting for the logger">&rarr; ' + fmtVal(p.pending_value) + '</span>' : '';
+            const addr = 'ns=2;s=' + p.gateway_id + '.' + p.point_id + (p.writable ? '.Setpoint' : '.Value');
+            return `<tr>
+                <td>${esc(p.device_name)}</td><td class="fw-semibold">${esc(p.point_name)}</td><td>${p.point_id}</td>
+                <td class="small">${esc(p.register_type)} @ ${p.address}</td><td class="small">${esc(p.data_type)}</td>
+                <td class="text-end fw-bold">${val}${pend}</td><td class="small text-muted">${esc(p.value_ts || '-')}</td>
+                <td class="mono small">${esc(addr)}</td>
+                <td class="small ${statusClass(p.write_status)}">${p.writable ? esc(p.write_status || '') : '<span class="text-muted">read-only</span>'}
+                    ${p.write_ts ? '<div class="text-muted">' + esc(p.write_ts) + '</div>' : ''}</td>
+                <td>${p.writable && CAN_WRITE ? '<button class="btn btn-sm btn-warning" onclick="openWrite(' + p.point_id + ')"><i class="bi bi-pencil-square"></i> Set</button>' : ''}</td>
+            </tr>`;
+        });
+        document.getElementById('point-rows').innerHTML = rows.length ? rows.join('') :
+            '<tr><td colspan="10" class="text-center text-muted py-4">This logger has not published any points yet.</td></tr>';
+    }).catch(() => {});
+    fetch('/api/events?gateway_id=' + encodeURIComponent(GID) + '&after=' + lastEventId).then(r => r.json()).then(evs => {
+        if (!evs.length) return;
+        const body = document.getElementById('event-rows');
+        body.querySelectorAll('.no-events').forEach(e => e.remove());
+        evs.forEach(e => {
+            lastEventId = Math.max(lastEventId, e.id);
+            body.insertAdjacentHTML('afterbegin', `<tr><td class="text-nowrap small text-muted">${esc(e.ts)}</td>
+                <td class="small lvl-${esc(e.level)}">${esc(e.level)}</td><td class="small">${esc(e.category)}</td>
+                <td class="small">${esc(e.message)}${e.username ? ' <span class="text-muted">(' + esc(e.username) + ')</span>' : ''}</td></tr>`);
+        });
+    }).catch(() => {});
+}
+
+let current = null, modal = null;
+function openWrite(pid) {
+    current = points[pid];
+    if (!modal) modal = new bootstrap.Modal(document.getElementById('writeModal'));
+    document.getElementById('w-label').textContent = current.device_name + ' / ' + current.point_name;
+    document.getElementById('w-current').textContent = current.value == null ? '-' : current.value;
+    document.getElementById('w-num').classList.toggle('d-none', current.is_bool);
+    document.getElementById('w-bool').classList.toggle('d-none', !current.is_bool);
+    document.getElementById('w-value').value = '';
+    document.getElementById('w-result').innerHTML = '';
+    modal.show();
+}
+const sendBtn = document.getElementById('w-send');
+if (sendBtn) sendBtn.addEventListener('click', () => {
+    let value;
+    if (current.is_bool) value = Number(document.getElementById('w-boolval').value);
+    else {
+        const raw = document.getElementById('w-value').value;
+        if (raw === '') { document.getElementById('w-result').innerHTML = '<div class="alert alert-warning mb-0">Enter a value.</div>'; return; }
+        value = Number(raw);
+    }
+    if (!confirm('Send ' + value + ' to ' + current.device_name + ' / ' + current.point_name + '?')) return;
+    sendBtn.disabled = true;
+    fetch('{{ url_for("api_write") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN},
+        body: JSON.stringify({gateway_id: GID, point_id: current.point_id, value: value})})
+        .then(r => r.json()).then(res => {
+            document.getElementById('w-result').innerHTML = res.success
+                ? '<div class="alert alert-success mb-0">' + esc(res.message) + '</div>'
+                : '<div class="alert alert-danger mb-0">' + esc(res.error) + '</div>';
+            refresh();
+        }).catch(e => { document.getElementById('w-result').innerHTML = '<div class="alert alert-danger mb-0">' + esc(e) + '</div>'; })
+        .finally(() => { sendBtn.disabled = false; });
+});
+refresh();
+setInterval(refresh, 3000);
+</script>
+{% endblock %}

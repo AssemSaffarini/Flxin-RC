@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}{% endblock %} - {{ APP_NAME }}</title>
+    <link rel="icon" href="{{ url_for('static', filename='logo/logo.png') }}">
+    <link href="{{ url_for('static', filename='css/bootstrap.min.css') }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/bootstrap-icons.css') }}" rel="stylesheet">
+    <style>
+        body { padding-top: 56px; background-color: #f4f6f9; }
+        .navbar-brand img { height: 30px; }
+        .brand-sub { font-size: .8rem; color: rgba(255,255,255,.6); border-left: 1px solid rgba(255,255,255,.3);
+                     margin-left: .6rem; padding-left: .6rem; line-height: 1.1; }
+        .brand-sub strong { color: #fff; font-size: 1rem; display: block; }
+        .sidebar { position: fixed; top: 56px; bottom: 0; left: 0; width: 220px; padding: 16px 0;
+                   background-color: #343a40; overflow-y: auto; z-index: 100; }
+        .sidebar .nav-link { color: rgba(255,255,255,.75); padding: .55rem 1.1rem; }
+        .sidebar .nav-link:hover { color: #fff; }
+        .sidebar .nav-link.active { color: #fff; background-color: rgba(255,255,255,.1); }
+        .sidebar .nav-link i { margin-right: 8px; }
+        .sidebar .side-title { color: rgba(255,255,255,.4); font-size: .7rem; text-transform: uppercase;
+                               letter-spacing: .08em; padding: .9rem 1.1rem .3rem; }
+        .main-content { margin-left: 220px; padding: 22px; }
+        @media (max-width: 767px) { .sidebar { display: none; } .main-content { margin-left: 0; } }
+        .card { box-shadow: 0 .125rem .25rem rgba(0,0,0,.075); margin-bottom: 20px; border: 0; }
+        .card-header { background-color: #fff; font-weight: 600; }
+        .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+        .dot-on { background: #28a745; box-shadow: 0 0 0 3px rgba(40,167,69,.2); }
+        .dot-off { background: #dc3545; }
+        .dot-unk { background: #adb5bd; }
+        .stat { font-size: 1.6rem; font-weight: 700; line-height: 1; }
+        .stat-label { font-size: .75rem; color: #6c757d; text-transform: uppercase; letter-spacing: .05em; }
+        .mono { font-family: SFMono-Regular, Consolas, monospace; font-size: .85rem; }
+        .table th { white-space: nowrap; }
+        .lvl-info { color: #0d6efd; } .lvl-warning { color: #b58100; } .lvl-error { color: #dc3545; }
+    </style>
+    {% block extra_css %}{% endblock %}
+</head>
+<body>
+<nav class="navbar navbar-expand navbar-dark bg-dark fixed-top">
+    <div class="container-fluid">
+        <a class="navbar-brand d-flex align-items-center" href="{{ url_for('dashboard') }}">
+            <img src="{{ url_for('static', filename='logo/logo.png') }}" alt="Flxin">
+            <span class="brand-sub"><strong>RC</strong>Remote Connect</span>
+        </a>
+        {% if current_user.is_authenticated %}
+        <ul class="navbar-nav ms-auto align-items-center">
+            <li class="nav-item me-3 small text-white-50" id="nav-db-status">
+                <span class="dot {{ 'dot-on' if rc_state.db.connected else 'dot-off' }}"></span>Database
+            </li>
+            <li class="nav-item me-3 small text-white-50" id="nav-opc-status">
+                <span class="dot {{ 'dot-on' if opc_status.running else 'dot-off' }}"></span>OPC UA
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" href="{{ url_for('account') }}"><i class="bi bi-person-circle"></i> {{ current_user.username }}
+                    <span class="badge bg-secondary">{{ current_user.role }}</span></a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" href="{{ url_for('logout') }}"><i class="bi bi-box-arrow-right"></i> Logout</a>
+            </li>
+        </ul>
+        {% endif %}
+    </div>
+</nav>
+
+{% if current_user.is_authenticated %}
+<nav class="sidebar">
+    <ul class="nav flex-column">
+        <li class="side-title">Monitoring</li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint in ('dashboard', 'logger_detail') %}active{% endif %}" href="{{ url_for('dashboard') }}"><i class="bi bi-hdd-network"></i> Loggers</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'events' %}active{% endif %}" href="{{ url_for('events') }}"><i class="bi bi-journal-text"></i> Event Log</a></li>
+        {% if current_user.role == 'admin' %}
+        <li class="side-title">Settings</li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'database_settings' %}active{% endif %}" href="{{ url_for('database_settings') }}"><i class="bi bi-database"></i> Database</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'opc_settings' %}active{% endif %}" href="{{ url_for('opc_settings') }}"><i class="bi bi-diagram-3"></i> OPC UA Server</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'users' %}active{% endif %}" href="{{ url_for('users') }}"><i class="bi bi-people"></i> Users</a></li>
+        {% endif %}
+        <li class="side-title">Account</li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'account' %}active{% endif %}" href="{{ url_for('account') }}"><i class="bi bi-key"></i> Change Password</a></li>
+    </ul>
+    <div class="text-white-50 small px-3 mt-4">{{ APP_FULL_NAME }} v{{ APP_VERSION }}</div>
+</nav>
+{% endif %}
+
+<main class="{{ 'main-content' if current_user.is_authenticated else 'container py-5' }}">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+        {{ message }}<button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+    {% endwith %}
+    {% if current_user.is_authenticated and current_user.must_change_password %}
+    <div class="alert alert-warning">You are using a default password. <a href="{{ url_for('account') }}">Change it now</a>.</div>
+    {% endif %}
+    {% block content %}{% endblock %}
+</main>
+
+<script src="{{ url_for('static', filename='js/bootstrap.bundle.min.js') }}"></script>
+<script>
+    const CSRF_TOKEN = "{{ csrf_token() }}";
+    function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+    function fmtVal(v) {
+        if (v === null || v === undefined) return '-';
+        if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(Math.round(v * 10000) / 10000);
+        return esc(v);
+    }
+    function ago(sec) {
+        if (sec === null || sec === undefined) return '';
+        if (sec < 60) return sec + ' s ago';
+        if (sec < 3600) return Math.floor(sec / 60) + ' min ago';
+        return Math.floor(sec / 3600) + ' h ago';
+    }
+    function setNavStatus(db, opc) {
+        const d = document.querySelector('#nav-db-status .dot'), o = document.querySelector('#nav-opc-status .dot');
+        if (d) d.className = 'dot ' + (db && db.connected ? 'dot-on' : 'dot-off');
+        if (o) o.className = 'dot ' + (opc && opc.running ? 'dot-on' : 'dot-off');
+    }
+</script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

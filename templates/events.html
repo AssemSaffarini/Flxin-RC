@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Event Log{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3 class="mb-0">Event Log</h3>
+    <div class="form-check form-switch">
+        <input class="form-check-input" type="checkbox" id="live" {% if page == 1 %}checked{% endif %}>
+        <label class="form-check-label" for="live">Live</label>
+    </div>
+</div>
+<form class="card card-body mb-3" method="GET">
+    <div class="row g-2 align-items-end">
+        <div class="col-md-2"><label class="form-label small" for="level">Level</label>
+            <select class="form-select form-select-sm" id="level" name="level"><option value="">All</option>
+                {% for l in ('info', 'warning', 'error') %}<option value="{{ l }}" {% if f.level == l %}selected{% endif %}>{{ l }}</option>{% endfor %}</select></div>
+        <div class="col-md-2"><label class="form-label small" for="category">Category</label>
+            <select class="form-select form-select-sm" id="category" name="category"><option value="">All</option>
+                {% for c in ('logger', 'write', 'database', 'opc', 'auth', 'system') %}<option value="{{ c }}" {% if f.category == c %}selected{% endif %}>{{ c }}</option>{% endfor %}</select></div>
+        <div class="col-md-3"><label class="form-label small" for="gateway_id">Logger</label>
+            <select class="form-select form-select-sm" id="gateway_id" name="gateway_id"><option value="">All</option>
+                {% for gid, lg in loggers.items() %}<option value="{{ gid }}" {% if f.gateway_id == gid %}selected{% endif %}>{{ lg.name }} ({{ gid }})</option>{% endfor %}</select></div>
+        <div class="col-md-3"><label class="form-label small" for="search">Search</label>
+            <input class="form-control form-control-sm" id="search" name="search" value="{{ f.search }}"></div>
+        <div class="col-md-2"><button class="btn btn-sm btn-dark w-100" type="submit"><i class="bi bi-funnel"></i> Filter</button></div>
+    </div>
+</form>
+<div class="card">
+    <div class="card-header small fw-normal text-muted">{{ total }} events &middot; page {{ page }} of {{ pages }}</div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover mb-0">
+            <thead><tr><th>Time</th><th>Level</th><th>Category</th><th>Logger</th><th>User</th><th>Message</th></tr></thead>
+            <tbody id="rows">
+            {% for e in rows %}
+            <tr><td class="text-nowrap small">{{ e.ts.strftime('%Y-%m-%d %H:%M:%S') }}</td>
+                <td class="small lvl-{{ e.level }}">{{ e.level }}</td><td class="small">{{ e.category }}</td>
+                <td class="small mono">{{ e.gateway_id or '' }}</td><td class="small">{{ e.username or '' }}</td>
+                <td class="small">{{ e.message }}</td></tr>
+            {% else %}
+            <tr><td colspan="6" class="text-center text-muted py-4">No events</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% if pages > 1 %}
+<nav><ul class="pagination pagination-sm">
+    {% if page > 1 %}<li class="page-item"><a class="page-link" href="{{ url_for('events', page=page-1, **f) }}">Newer</a></li>{% endif %}
+    {% if page < pages %}<li class="page-item"><a class="page-link" href="{{ url_for('events', page=page+1, **f) }}">Older</a></li>{% endif %}
+</ul></nav>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+const F = {{ f|tojson }};
+let lastId = {{ rows[0].id if rows else 0 }};
+setInterval(() => {
+    if (!document.getElementById('live').checked) return;
+    const q = new URLSearchParams({after: lastId});
+    if (F.gateway_id) q.set('gateway_id', F.gateway_id);
+    fetch('/api/events?' + q).then(r => r.json()).then(evs => {
+        evs.filter(e => (!F.level || e.level === F.level) && (!F.category || e.category === F.category) &&
+                        (!F.search || e.message.toLowerCase().includes(F.search.toLowerCase())))
+           .forEach(e => document.getElementById('rows').insertAdjacentHTML('afterbegin',
+            `<tr class="table-light"><td class="text-nowrap small">${esc(e.ts)}</td><td class="small lvl-${esc(e.level)}">${esc(e.level)}</td>
+             <td class="small">${esc(e.category)}</td><td class="small mono">${esc(e.gateway_id || '')}</td>
+             <td class="small">${esc(e.username || '')}</td><td class="small">${esc(e.message)}</td></tr>`));
+        evs.forEach(e => lastId = Math.max(lastId, e.id));
+    }).catch(() => {});
+}, 3000);
+</script>
+{% endblock %}

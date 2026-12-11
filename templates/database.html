@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Database{% endblock %}
+{% block content %}
+<h3 class="mb-3">Database</h3>
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span>PostgreSQL connection</span>
+        {% if rc_state.db.connected %}
+        <span class="badge bg-success">Connected</span>
+        {% else %}
+        <span class="badge bg-danger">Not connected</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% if not rc_state.db.connected and rc_state.db.error %}
+        <div class="alert alert-danger small">{{ rc_state.db.error }}</div>
+        {% endif %}
+        <p class="small text-muted">Current connection: <span class="mono">{{ masked }}</span></p>
+        <form method="POST" id="db-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="row g-3">
+                <div class="col-md-6"><label class="form-label" for="host">Host</label>
+                    <input class="form-control" id="host" name="host" value="{{ cfg.db.host }}"></div>
+                <div class="col-md-2"><label class="form-label" for="port">Port</label>
+                    <input class="form-control" id="port" name="port" type="number" min="1" max="65535" value="{{ cfg.db.port }}"></div>
+                <div class="col-md-4"><label class="form-label" for="database">Database</label>
+                    <input class="form-control" id="database" name="database" value="{{ cfg.db.database }}"></div>
+                <div class="col-md-4"><label class="form-label" for="username">Username</label>
+                    <input class="form-control" id="username" name="username" value="{{ cfg.db.username }}" autocomplete="off"></div>
+                <div class="col-md-4"><label class="form-label" for="password">Password</label>
+                    <input class="form-control" id="password" name="password" type="password" autocomplete="new-password"
+                           placeholder="{{ 'stored - leave empty to keep' if cfg.db.password else 'not set' }}">
+                    {% if cfg.db.password %}<div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="clear_password" name="clear_password">
+                        <label class="form-check-label small" for="clear_password">Remove stored password</label></div>{% endif %}</div>
+                <div class="col-md-4"><label class="form-label" for="sslmode">SSL mode</label>
+                    <select class="form-select" id="sslmode" name="sslmode">
+                        {% for m in ('disable', 'prefer', 'require', 'verify-ca', 'verify-full') %}
+                        <option value="{{ m }}" {% if cfg.db.sslmode == m %}selected{% endif %}>{{ m }}</option>{% endfor %}
+                    </select></div>
+                <div class="col-12"><label class="form-label" for="connection_string">Connection string (optional)</label>
+                    <input class="form-control mono" id="connection_string" name="connection_string" value="{{ cfg.db.connection_string }}"
+                           placeholder="postgresql+psycopg://user:password@host:5432/database?sslmode=require" autocomplete="off">
+                    <div class="form-text">When filled in, it is used instead of the fields above.</div></div>
+            </div>
+            <hr>
+            <h6>Monitoring</h6>
+            <div class="row g-3">
+                <div class="col-md-4"><label class="form-label" for="monitor_interval_seconds">Refresh every (seconds)</label>
+                    <input class="form-control" id="monitor_interval_seconds" name="monitor_interval_seconds" type="number" min="1" max="3600" value="{{ cfg.monitor_interval_seconds }}"></div>
+                <div class="col-md-4"><label class="form-label" for="offline_after_seconds">Offline after (seconds)</label>
+                    <input class="form-control" id="offline_after_seconds" name="offline_after_seconds" type="number" min="0" max="86400" value="{{ cfg.offline_after_seconds }}">
+                    <div class="form-text">0 = automatic: 3 &times; the logger's heartbeat + 10 s.</div></div>
+                <div class="col-md-4 d-flex align-items-center"><div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="require_logger_online_for_writes" name="require_logger_online_for_writes" {% if cfg.require_logger_online_for_writes %}checked{% endif %}>
+                    <label class="form-check-label" for="require_logger_online_for_writes">Only send writes to online loggers</label></div></div>
+            </div>
+            <div class="d-flex justify-content-between mt-4">
+                <button class="btn btn-primary" type="submit"><i class="bi bi-save"></i> Save</button>
+                <button class="btn btn-outline-secondary" type="button" id="test-btn"><i class="bi bi-plug"></i> Test connection</button>
+            </div>
+            <div id="test-result" class="mt-3"></div>
+        </form>
+    </div>
+</div>
+<div class="card">
+    <div class="card-header">Tables</div>
+    <div class="card-body small">
+        <p>Flxin RC creates these tables when it first connects (the loggers create the same ones):</p>
+        <ul class="mb-0">
+            <li><code>gateways</code>: loggers allowed to sync, managed from the Loggers page.</li>
+            <li><code>live_points</code>: one row per point per logger. The logger publishes values; Flxin RC sets <code>value</code> and <code>rc_write = 1</code> together to request a write.</li>
+            <li><code>gateway_heartbeats</code>: one row per logger, updated at every heartbeat.</li>
+        </ul>
+    </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('test-btn').addEventListener('click', () => {
+    const f = document.getElementById('db-form'), out = document.getElementById('test-result');
+    const body = {};
+    ['host', 'port', 'database', 'username', 'password', 'sslmode', 'connection_string'].forEach(k => body[k] = f.elements[k].value);
+    out.innerHTML = '<div class="text-muted">Testing...</div>';
+    fetch('{{ url_for("database_test") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN}, body: JSON.stringify(body)})
+        .then(r => r.json()).then(r => {
+            out.innerHTML = r.success ? '<div class="alert alert-success mb-0">' + esc(r.message) + '</div>'
+                                      : '<div class="alert alert-danger mb-0">' + esc(r.error) + '</div>';
+        }).catch(e => out.innerHTML = '<div class="alert alert-danger mb-0">' + esc(e) + '</div>');
+});
+</script>
+{% endblock %}

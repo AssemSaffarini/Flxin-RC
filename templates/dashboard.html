@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Loggers{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3 class="mb-0">Loggers</h3>
+    {% if current_user.role == 'admin' %}
+    <button class="btn btn-dark" data-bs-toggle="modal" data-bs-target="#addLoggerModal"><i class="bi bi-plus-lg"></i> Register logger</button>
+    {% endif %}
+</div>
+
+<div class="row g-3 mb-2">
+    <div class="col-6 col-lg"><div class="card h-100"><div class="card-body"><div class="stat" id="st-total">-</div><div class="stat-label">Loggers</div></div></div></div>
+    <div class="col-6 col-lg"><div class="card h-100"><div class="card-body"><div class="stat text-success" id="st-online">-</div><div class="stat-label">Online</div></div></div></div>
+    <div class="col-6 col-lg"><div class="card h-100"><div class="card-body"><div class="stat text-danger" id="st-offline">-</div><div class="stat-label">Offline</div></div></div></div>
+    <div class="col-6 col-lg"><div class="card h-100"><div class="card-body"><div class="stat" id="st-points">-</div><div class="stat-label">Points</div></div></div></div>
+    <div class="col-6 col-lg"><div class="card h-100"><div class="card-body"><div class="stat text-warning" id="st-pending">-</div><div class="stat-label">Pending writes</div></div></div></div>
+</div>
+
+<div id="db-alert" class="alert alert-danger d-none"></div>
+
+<div class="card">
+    <div class="card-header d-flex justify-content-between">
+        <span>Live loggers</span>
+        <span class="small text-muted fw-normal">Refreshed <span id="refreshed">-</span></span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+            <tr>
+                <th>Status</th><th>Logger</th><th>Gateway ID</th>
+                <th title="Last heartbeat from the logger (logger clock)">Last sent (heartbeat)</th>
+                <th title="Newest reading timestamp the logger published">Last data</th>
+                <th title="Last time the logger applied a write from RC">Last received (write)</th>
+                <th>Points</th><th>Pending writes</th>
+            </tr>
+            </thead>
+            <tbody id="logger-rows">
+            <tr><td colspan="8" class="text-center text-muted py-4">Loading...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% if current_user.role == 'admin' %}
+<div class="modal fade" id="addLoggerModal" tabindex="-1">
+    <div class="modal-dialog">
+        <form class="modal-content" method="POST" action="{{ url_for('add_logger') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="modal-header"><h5 class="modal-title">Register logger</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-body">
+                <p class="small text-muted">Only registered loggers may sync with the database. Find the Gateway ID on the
+                    logger under <strong>SQL Integration &gt; Cloud Sync</strong>.</p>
+                <div class="mb-3"><label class="form-label" for="gateway_id">Gateway ID</label>
+                    <input class="form-control mono" id="gateway_id" name="gateway_id" required maxlength="64" pattern="[A-Za-z0-9_\-]+"></div>
+                <div class="mb-3"><label class="form-label" for="name">Name</label>
+                    <input class="form-control" id="name" name="name" maxlength="255" placeholder="e.g. Plant A - Boiler room"></div>
+                <div class="mb-3"><label class="form-label" for="description">Description</label>
+                    <input class="form-control" id="description" name="description" maxlength="255"></div>
+            </div>
+            <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button class="btn btn-dark" type="submit">Register</button></div>
+        </form>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+function statusCell(l, dbOk) {
+    if (!dbOk || l.db_unreachable) return '<span class="dot dot-unk"></span><span class="text-muted">Unknown</span>';
+    if (!l.registered) return '<span class="dot dot-unk"></span><span class="text-muted">Not registered</span>';
+    if (!l.last_seen) return '<span class="dot dot-unk"></span><span class="text-muted">Waiting for first heartbeat</span>';
+    return l.online ? '<span class="dot dot-on"></span><span class="text-success fw-semibold">Online</span>'
+                    : '<span class="dot dot-off"></span><span class="text-danger fw-semibold">Offline</span>';
+}
+function refresh() {
+    fetch('{{ url_for("api_state") }}').then(r => r.json()).then(s => {
+        setNavStatus(s.db, s.opc);
+        const dbOk = s.db.connected;
+        const alert = document.getElementById('db-alert');
+        alert.classList.toggle('d-none', dbOk);
+        if (!dbOk) alert.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Database not connected: ' + esc(s.db.error) +
+            {% if current_user.role == 'admin' %}' &middot; <a href="{{ url_for("database_settings") }}">Database settings</a>'{% else %}''{% endif %};
+        const L = s.loggers;
+        document.getElementById('st-total').textContent = L.length;
+        document.getElementById('st-online').textContent = L.filter(l => l.online && dbOk).length;
+        document.getElementById('st-offline').textContent = L.filter(l => !l.online || !dbOk).length;
+        document.getElementById('st-points').textContent = L.reduce((a, l) => a + l.points, 0);
+        document.getElementById('st-pending').textContent = L.reduce((a, l) => a + l.pending_writes, 0);
+        document.getElementById('refreshed').textContent = s.refreshed_at || '-';
+        const rows = L.map(l => `<tr>
+            <td>${statusCell(l, dbOk)}</td>
+            <td><a href="/loggers/${encodeURIComponent(l.gateway_id)}" class="fw-semibold">${esc(l.name)}</a>
+                ${l.description ? '<div class="small text-muted">' + esc(l.description) + '</div>' : ''}</td>
+            <td class="mono">${esc(l.gateway_id)}</td>
+            <td>${esc(l.last_seen || '-')}<div class="small text-muted">${ago(l.last_seen_ago)}${l.last_seen ? ' &middot; every ' + l.interval + ' s' : ''}</div></td>
+            <td>${esc(l.last_data || '-')}</td>
+            <td>${esc(l.last_write || '-')}</td>
+            <td>${l.points}<span class="small text-muted"> (${l.writable_points} writable, ${l.devices} devices)</span></td>
+            <td>${l.pending_writes ? '<span class="badge bg-warning text-dark">' + l.pending_writes + '</span>' : '0'}</td>
+        </tr>`);
+        document.getElementById('logger-rows').innerHTML = rows.length ? rows.join('') :
+            '<tr><td colspan="8" class="text-center text-muted py-4">No loggers yet. Register a logger with its Gateway ID, then enable Cloud Sync on the logger.</td></tr>';
+    }).catch(() => {});
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+{% endblock %}
