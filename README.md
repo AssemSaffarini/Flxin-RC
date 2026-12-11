@@ -29,7 +29,28 @@ reads the row first, writes X to the device, reads it back, then sets `rc_write 
 `value` = read-back and `write_status` = `OK ...` or `FAILED: reason`. While `rc_write = 1` the
 logger never overwrites the row.
 
-## Install and run (Windows PC)
+## Run with Docker (PostgreSQL included)
+
+```powershell
+cd Flxin-RC
+copy .env.example .env      # then edit .env: passwords, ports, OPC login, TZ
+docker compose up -d --build
+```
+
+- Web GUI: `http://<pc>:8080` (first login **admin / admin**)
+- OPC UA: `opc.tcp://<pc>:<OPC_PORT>/flxinrc` (OPC login from `OPC_USERNAME` / `OPC_PASSWORD`)
+- PostgreSQL: published on `POSTGRES_PORT` (5432) for the loggers; database/user/password from `.env`
+
+The values in `.env` are the starting settings; settings saved later in the GUI are kept in the
+`rc_data` volume and win. Data lives in the `pgdata` and `rc_data` volumes
+(`docker compose down` keeps them, `docker compose down -v` deletes them).
+Set `TZ` to the loggers' time zone. If port 4840 is already used on the PC (for example by the
+OPC Foundation Local Discovery Server), set `OPC_PORT=4841`.
+
+On the loggers, use the PC's address (or the Cloudflare forwarder) with port 5432, database
+`flxin_rc` and the `POSTGRES_USER` / `POSTGRES_PASSWORD` from `.env`.
+
+## Install and run without Docker (Windows PC)
 
 ```powershell
 cd Flxin-RC

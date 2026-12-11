@@ -1,0 +1,54 @@
+# Flxin RC + PostgreSQL
+#   copy .env.example to .env and set the passwords, then:
+#   docker compose up -d --build
+# Web GUI: http://<pc>:${WEB_PORT}   OPC UA: opc.tcp://<pc>:${OPC_PORT}/flxinrc
+# PostgreSQL is published on ${POSTGRES_PORT} so loggers can reach it (e.g. through a Cloudflare Tunnel).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-flxin_rc}
+      POSTGRES_USER: ${POSTGRES_USER:-flxin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rc:
+    build: .
+    image: flxin-rc:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RC_DB_HOST: postgres
+      RC_DB_PORT: "5432"
+      RC_DB_NAME: ${POSTGRES_DB:-flxin_rc}
+      RC_DB_USER: ${POSTGRES_USER:-flxin}
+      RC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      RC_DB_SSLMODE: disable
+      RC_WEB_PORT: "8080"
+      RC_OPC_PORT: ${OPC_PORT:-4840}
+      RC_OPC_USERNAME: ${OPC_USERNAME:-}
+      RC_OPC_PASSWORD: ${OPC_PASSWORD:-}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+      # same port inside and outside, so the endpoint URL the server announces is reachable
+      - "${OPC_PORT:-4840}:${OPC_PORT:-4840}"
+    volumes:
+      - rc_data:/data
+
+volumes:
+  pgdata:
+  rc_data:

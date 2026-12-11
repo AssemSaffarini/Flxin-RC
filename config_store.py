@@ -2,6 +2,11 @@
 
 The PostgreSQL connection lives here (not in a database), so the RC can start
 and show its settings page even when the database is unreachable.
+
+Environment variables (used by Docker) give the starting values; once settings are
+saved from the GUI, the saved file wins:
+  RC_INSTANCE_DIR, RC_DB_HOST, RC_DB_PORT, RC_DB_NAME, RC_DB_USER, RC_DB_PASSWORD,
+  RC_DB_SSLMODE, RC_DB_URL, RC_OPC_PORT, RC_OPC_USERNAME, RC_OPC_PASSWORD, RC_WEB_PORT
 """
 import copy
 import json
@@ -10,7 +15,7 @@ import threading
 from urllib.parse import quote_plus
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-INSTANCE_DIR = os.path.join(BASE_DIR, 'instance')
+INSTANCE_DIR = os.environ.get('RC_INSTANCE_DIR') or os.path.join(BASE_DIR, 'instance')
 CONFIG_PATH = os.path.join(INSTANCE_DIR, 'rc_config.json')
 
 DEFAULTS = {
@@ -43,6 +48,28 @@ DEFAULTS = {
     'event_retention': 50000,
 }
 
+_ENV = {  # env var -> (section, key, type)
+    'RC_DB_HOST': ('db', 'host', str), 'RC_DB_PORT': ('db', 'port', int), 'RC_DB_NAME': ('db', 'database', str),
+    'RC_DB_USER': ('db', 'username', str), 'RC_DB_PASSWORD': ('db', 'password', str),
+    'RC_DB_SSLMODE': ('db', 'sslmode', str), 'RC_DB_URL': ('db', 'connection_string', str),
+    'RC_OPC_PORT': ('opc', 'port', int), 'RC_OPC_USERNAME': ('opc', 'username', str),
+    'RC_OPC_PASSWORD': ('opc', 'password', str), 'RC_WEB_PORT': (None, 'web_port', int),
+}
+
+
+def _defaults():
+    out = copy.deepcopy(DEFAULTS)
+    for var, (section, key, typ) in _ENV.items():
+        val = os.environ.get(var)
+        if val is None or val == '':
+            continue
+        try:
+            (out[section] if section else out)[key] = typ(val)
+        except ValueError:
+            pass
+    return out
+
+
 _lock = threading.RLock()
 
 
@@ -65,7 +92,7 @@ def load():
                     data = json.load(f)
             except (OSError, ValueError):
                 data = {}
-        return _merge(DEFAULTS, data)
+        return _merge(_defaults(), data)
 
 
 def save(cfg):
