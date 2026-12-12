@@ -269,6 +269,8 @@ class RCOpcServer:
                 'device_name': dev, 'point_id': p['point_id'], 'point_name': p['point_name'],
                 'data_type': p['data_type'], 'opc_type': 'Boolean' if p['is_bool'] else 'Double',
                 'writable': p['writable'], 'value': p['value'], 'value_ts': p['value_ts'],
+                'rc_write': p['rc_write'], 'pending_value': p['pending_value'], 'write_status': p['write_status'],
+                'write_ts': p['write_ts'], 'device_id': p['device_id'],
                 'in_server': p['key'] in in_server,
                 'browse_path': f"Objects/FlxinRC/{p['logger_name']}/{dev}/{p['point_name']}_{p['point_id']}",
                 'value_node': f'ns={ns};s={base}.Value',

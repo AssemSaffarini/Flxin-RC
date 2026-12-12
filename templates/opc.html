@@ -66,8 +66,8 @@
         <div class="table-responsive" style="max-height:560px">
             <table class="table table-sm table-hover align-middle mb-0">
                 <thead class="sticky-top bg-body"><tr><th>Logger</th><th>Device</th><th>Point</th><th>Type</th><th>Access</th>
-                    <th class="text-end">Value</th><th>Value address</th><th>Setpoint address</th></tr></thead>
-                <tbody id="opc-points"><tr><td colspan="8" class="text-muted">Loading...</td></tr></tbody>
+                    <th class="text-end">Value</th><th>Time</th><th>Value address</th><th>Setpoint address</th><th>Write</th></tr></thead>
+                <tbody id="opc-points"><tr><td colspan="10" class="text-muted">Loading...</td></tr></tbody>
             </table>
         </div>
     </div>
@@ -96,11 +96,40 @@
             <code>OK</code> or <code>FAILED: reason</code>. The namespace index is usually 2; check it in your client if not.</p>
     </div>
 </div>
+<div class="modal fade" id="opcWriteModal" tabindex="-1" aria-labelledby="opc-w-title" aria-hidden="true">
+    <div class="modal-dialog"><div class="modal-content">
+        <div class="modal-header"><h5 class="modal-title" id="opc-w-title">Write value</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+        <div class="modal-body">
+            <p class="mb-1 fw-semibold" id="opc-w-label"></p>
+            <p class="small text-muted">Current value: <span id="opc-w-current"></span>. The logger applies the value at its next
+                heartbeat, writes it to the device and reports the result in the Write column.</p>
+            <div id="opc-w-num"><label class="form-label" for="opc-w-value">New value</label>
+                <input class="form-control" type="number" step="any" id="opc-w-value"></div>
+            <div id="opc-w-bool" class="d-none"><label class="form-label" for="opc-w-boolval">New value</label>
+                <select class="form-select" id="opc-w-boolval"><option value="1">ON / True / 1</option><option value="0">OFF / False / 0</option></select></div>
+            <div id="opc-w-result" class="mt-3"></div>
+        </div>
+        <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+            <button class="btn btn-warning" id="opc-w-send"><i class="bi bi-send"></i> Send to logger</button></div>
+    </div></div>
+</div>
 {% endblock %}
 {% block scripts %}
 <style>.opc-addr { cursor: pointer; white-space: nowrap; } .opc-addr:hover { text-decoration: underline; }</style>
 <script>
 let opcRows = [];
+function opcVal(r, v) { return v == null ? '-' : r.opc_type === 'Boolean' ? (v ? 'True' : 'False') : fmtVal(v); }
+function opcWriteCell(r) {
+    if (!r.writable) return '<span class="text-muted">-</span>';
+    let h = '<button class="btn btn-sm btn-warning py-0" data-write="' + esc(r.key) + '"><i class="bi bi-pencil-square"></i> Set</button>';
+    if (r.rc_write) h += ' <span class="badge bg-warning text-dark" title="Sent, waiting for the logger">&rarr; ' + opcVal(r, r.pending_value) + '</span>';
+    else if (r.write_status) {
+        const cls = /^OK/.test(r.write_status) ? 'text-success' : /^FAILED/.test(r.write_status) ? 'text-danger' : 'text-muted';
+        h += '<div class="' + cls + '" title="' + esc(r.write_ts || '') + '">' + esc(r.write_status) + '</div>';
+    }
+    return h;
+}
 function opcRender() {
     const q = document.getElementById('opc-search').value.trim().toLowerCase();
     const lg = document.getElementById('opc-logger').value;
@@ -112,8 +141,9 @@ function opcRender() {
         '<tr title="' + esc(r.browse_path) + '"><td>' + esc(r.logger_name) + '</td><td>' + esc(r.device_name) + '</td><td>' + esc(r.point_name) +
         ' <span class="text-muted">#' + r.point_id + '</span></td><td>' + esc(r.opc_type) + '</td><td>' +
         (r.writable ? '<span class="badge bg-primary">Read/Write</span>' : '<span class="badge bg-secondary">Read</span>') + '</td>' +
-        '<td class="text-end mono">' + (r.value == null ? '-' : r.opc_type === 'Boolean' ? (r.value ? 'True' : 'False') : fmtVal(r.value)) + '</td><td>' + addr(r.value_node) + '</td><td>' + addr(r.setpoint_node) + '</td></tr>').join('')
-        : '<tr><td colspan="8" class="text-muted">' + (opcRows.length ? 'No points match.' : 'No points yet. Points appear when a registered logger with Cloud Sync enabled publishes to live_points.') + '</td></tr>';
+        '<td class="text-end mono">' + opcVal(r, r.value) + '</td><td class="text-nowrap text-muted">' + esc(r.value_ts || '-') + '</td>' +
+        '<td>' + addr(r.value_node) + '</td><td>' + addr(r.setpoint_node) + '</td><td>' + opcWriteCell(r) + '</td></tr>').join('')
+        : '<tr><td colspan="10" class="text-muted">' + (opcRows.length ? 'No points match.' : 'No points yet. Points appear when a registered logger with Cloud Sync enabled publishes to live_points.') + '</td></tr>';
 }
 function opcLoad() {
     fetch('{{ url_for("api_opc_points") }}').then(r => r.json()).then(d => {
@@ -128,12 +158,49 @@ function opcLoad() {
 }
 document.getElementById('opc-search').addEventListener('input', opcRender);
 document.getElementById('opc-logger').addEventListener('change', opcRender);
+let opcCurrent = null, opcModal = null;
 document.getElementById('opc-points').addEventListener('click', e => {
+    const wb = e.target.closest('[data-write]');
+    if (wb) {
+        opcCurrent = opcRows.find(r => r.key === wb.dataset.write);
+        if (!opcCurrent) return;
+        const isBool = opcCurrent.opc_type === 'Boolean';
+        if (!opcModal) opcModal = new bootstrap.Modal(document.getElementById('opcWriteModal'));
+        document.getElementById('opc-w-label').textContent = opcCurrent.logger_name + ' / ' + opcCurrent.device_name + ' / ' + opcCurrent.point_name;
+        document.getElementById('opc-w-current').textContent = opcVal(opcCurrent, opcCurrent.value) + (opcCurrent.value_ts ? ' (' + opcCurrent.value_ts + ')' : '');
+        document.getElementById('opc-w-num').classList.toggle('d-none', isBool);
+        document.getElementById('opc-w-bool').classList.toggle('d-none', !isBool);
+        document.getElementById('opc-w-value').value = '';
+        document.getElementById('opc-w-result').innerHTML = '';
+        opcModal.show();
+        return;
+    }
     const el = e.target.closest('[data-copy]');
     if (!el) return;
     const txt = el.dataset.copy, done = () => { const o = el.textContent; el.textContent = 'Copied'; setTimeout(() => el.textContent = o, 900); };
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(txt).then(done);
     else { const t = document.createElement('textarea'); t.value = txt; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); done(); }
+});
+const opcSend = document.getElementById('opc-w-send');
+opcSend.addEventListener('click', () => {
+    const r = opcCurrent, out = document.getElementById('opc-w-result');
+    let value;
+    if (r.opc_type === 'Boolean') value = Number(document.getElementById('opc-w-boolval').value);
+    else {
+        const raw = document.getElementById('opc-w-value').value;
+        if (raw === '') { out.innerHTML = '<div class="alert alert-warning mb-0">Enter a value.</div>'; return; }
+        value = Number(raw);
+    }
+    if (!confirm('Send ' + value + ' to ' + r.device_name + ' / ' + r.point_name + '?')) return;
+    opcSend.disabled = true;
+    fetch('{{ url_for("api_write") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN},
+        body: JSON.stringify({gateway_id: r.gateway_id, point_id: r.point_id, value: value})})
+        .then(res => res.json()).then(res => {
+            out.innerHTML = res.success ? '<div class="alert alert-success mb-0">' + esc(res.message) + '</div>'
+                                        : '<div class="alert alert-danger mb-0">' + esc(res.error) + '</div>';
+            opcLoad();
+        }).catch(e => { out.innerHTML = '<div class="alert alert-danger mb-0">' + esc(e) + '</div>'; })
+        .finally(() => { opcSend.disabled = false; });
 });
 opcLoad();
 setInterval(opcLoad, 5000);
