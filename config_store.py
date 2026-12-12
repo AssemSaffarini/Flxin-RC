@@ -116,9 +116,18 @@ def update(section, values):
         return cfg
 
 
+def normalize_url(url):
+    """Connection strings copied from providers (Neon, Supabase, Heroku...) start with
+    postgres:// or postgresql://, which SQLAlchemy maps to psycopg2. Flxin RC ships psycopg 3."""
+    for prefix in ('postgresql://', 'postgres://', 'postgresql+psycopg2://'):
+        if url.startswith(prefix):
+            return 'postgresql+psycopg://' + url[len(prefix):]
+    return url
+
+
 def database_url(db_cfg):
     if (db_cfg.get('connection_string') or '').strip():
-        return db_cfg['connection_string'].strip()
+        return normalize_url(db_cfg['connection_string'].strip())
     user = quote_plus(db_cfg.get('username') or '')
     pwd = quote_plus(db_cfg.get('password') or '')
     auth = f"{user}:{pwd}@" if pwd else f"{user}@"
