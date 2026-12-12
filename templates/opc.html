@@ -50,6 +50,29 @@
     </div>
 </div>
 <div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span>Points in the OPC server <span class="badge bg-secondary" id="opc-count">-</span></span>
+        <div class="d-flex gap-2 align-items-center">
+            <select class="form-select form-select-sm" id="opc-logger" aria-label="Logger" style="width:auto"><option value="">All loggers</option></select>
+            <input class="form-control form-control-sm" id="opc-search" type="search" placeholder="Search point, device or address" aria-label="Search" style="width:260px">
+            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('opc_points_csv') }}"><i class="bi bi-download"></i> CSV</a>
+        </div>
+    </div>
+    <div class="card-body small">
+        <p class="text-muted mb-2">Every point in <code>live_points</code> gets its OPC address automatically. New points appear here
+            and in the OPC server within one refresh, and their addresses never change. Click an address to copy it.</p>
+        <div id="opc-stopped" class="alert alert-warning py-2 d-none">The OPC UA server is not running: these are the addresses the
+            points will have once it is started.</div>
+        <div class="table-responsive" style="max-height:560px">
+            <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="sticky-top bg-body"><tr><th>Logger</th><th>Device</th><th>Point</th><th>Type</th><th>Access</th>
+                    <th class="text-end">Value</th><th>Value address</th><th>Setpoint address</th></tr></thead>
+                <tbody id="opc-points"><tr><td colspan="8" class="text-muted">Loading...</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+</div>
+<div class="card">
     <div class="card-header">Address space</div>
     <div class="card-body small">
         <pre class="bg-light p-3 mb-3">Objects / FlxinRC
@@ -73,4 +96,46 @@
             <code>OK</code> or <code>FAILED: reason</code>. The namespace index is usually 2; check it in your client if not.</p>
     </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<style>.opc-addr { cursor: pointer; white-space: nowrap; } .opc-addr:hover { text-decoration: underline; }</style>
+<script>
+let opcRows = [];
+function opcRender() {
+    const q = document.getElementById('opc-search').value.trim().toLowerCase();
+    const lg = document.getElementById('opc-logger').value;
+    const rows = opcRows.filter(r => (!lg || r.gateway_id === lg) && (!q ||
+        [r.logger_name, r.device_name, r.point_name, r.value_node, r.setpoint_node || '', String(r.point_id)].join(' ').toLowerCase().includes(q)));
+    document.getElementById('opc-count').textContent = rows.length === opcRows.length ? opcRows.length : rows.length + ' / ' + opcRows.length;
+    const addr = a => a ? '<span class="mono opc-addr" title="Click to copy" data-copy="' + esc(a) + '">' + esc(a) + '</span>' : '<span class="text-muted">-</span>';
+    document.getElementById('opc-points').innerHTML = rows.length ? rows.map(r =>
+        '<tr title="' + esc(r.browse_path) + '"><td>' + esc(r.logger_name) + '</td><td>' + esc(r.device_name) + '</td><td>' + esc(r.point_name) +
+        ' <span class="text-muted">#' + r.point_id + '</span></td><td>' + esc(r.opc_type) + '</td><td>' +
+        (r.writable ? '<span class="badge bg-primary">Read/Write</span>' : '<span class="badge bg-secondary">Read</span>') + '</td>' +
+        '<td class="text-end mono">' + (r.value == null ? '-' : r.opc_type === 'Boolean' ? (r.value ? 'True' : 'False') : fmtVal(r.value)) + '</td><td>' + addr(r.value_node) + '</td><td>' + addr(r.setpoint_node) + '</td></tr>').join('')
+        : '<tr><td colspan="8" class="text-muted">' + (opcRows.length ? 'No points match.' : 'No points yet. Points appear when a registered logger with Cloud Sync enabled publishes to live_points.') + '</td></tr>';
+}
+function opcLoad() {
+    fetch('{{ url_for("api_opc_points") }}').then(r => r.json()).then(d => {
+        opcRows = d.points;
+        document.getElementById('opc-stopped').classList.toggle('d-none', d.running);
+        const sel = document.getElementById('opc-logger'), cur = sel.value;
+        const loggers = [...new Map(opcRows.map(r => [r.gateway_id, r.logger_name])).entries()];
+        sel.innerHTML = '<option value="">All loggers</option>' + loggers.map(([id, n]) =>
+            '<option value="' + esc(id) + '"' + (id === cur ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+        opcRender();
+    }).catch(() => {});
+}
+document.getElementById('opc-search').addEventListener('input', opcRender);
+document.getElementById('opc-logger').addEventListener('change', opcRender);
+document.getElementById('opc-points').addEventListener('click', e => {
+    const el = e.target.closest('[data-copy]');
+    if (!el) return;
+    const txt = el.dataset.copy, done = () => { const o = el.textContent; el.textContent = 'Copied'; setTimeout(() => el.textContent = o, 900); };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(txt).then(done);
+    else { const t = document.createElement('textarea'); t.value = txt; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); done(); }
+});
+opcLoad();
+setInterval(opcLoad, 5000);
+</script>
 {% endblock %}

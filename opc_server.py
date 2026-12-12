@@ -253,6 +253,32 @@ class RCOpcServer:
             for k in [k for k in self._nodes if '.dev' in k and k.count('.') == 1 and k not in used]:
                 self._delete(k)
 
+    # ---------------- address list (GUI) ----------------
+    def address_rows(self, points):
+        """OPC addresses of every point, for the GUI and CSV export. The NodeIds are fixed
+        (logger id + point id), so they are shown even while the server is stopped."""
+        ns = self.idx if self.idx is not None else 2
+        with self._lock:
+            in_server = set(self._point_meta) if self.server is not None else set()
+        rows = []
+        for p in points.values():
+            base = f"{p['gateway_id']}.{p['point_id']}"
+            dev = p['device_name'] or f"Device {p['device_id']}"
+            rows.append({
+                'key': p['key'], 'gateway_id': p['gateway_id'], 'logger_name': p['logger_name'],
+                'device_name': dev, 'point_id': p['point_id'], 'point_name': p['point_name'],
+                'data_type': p['data_type'], 'opc_type': 'Boolean' if p['is_bool'] else 'Double',
+                'writable': p['writable'], 'value': p['value'], 'value_ts': p['value_ts'],
+                'in_server': p['key'] in in_server,
+                'browse_path': f"Objects/FlxinRC/{p['logger_name']}/{dev}/{p['point_name']}_{p['point_id']}",
+                'value_node': f'ns={ns};s={base}.Value',
+                'timestamp_node': f'ns={ns};s={base}.Timestamp',
+                'setpoint_node': f'ns={ns};s={base}.Setpoint' if p['writable'] else None,
+                'write_status_node': f'ns={ns};s={base}.WriteStatus' if p['writable'] else None,
+            })
+        rows.sort(key=lambda r: (r['logger_name'].lower(), r['device_name'].lower(), r['point_id']))
+        return rows
+
     # ---------------- client writes ----------------
     def _guarded_write(self, session, params, lib_write):
         cfg = self._cfg or {}

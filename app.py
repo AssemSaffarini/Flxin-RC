@@ -518,6 +518,33 @@ def opc_settings():
     return render_template('opc.html', cfg=cfg, sample=sample)
 
 
+@app.route('/api/opc/points')
+@login_required
+@role_required('admin')
+def api_opc_points():
+    rows = opc.address_rows(monitor.state['points'])
+    return jsonify({'points': rows, 'running': opc.status['running'], 'endpoint': opc.status['endpoint'],
+                    'refreshed_at': monitor.state['refreshed_at']})
+
+
+@app.route('/settings/opc/points.csv')
+@login_required
+@role_required('admin')
+def opc_points_csv():
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(['Logger', 'Gateway ID', 'Device', 'Point', 'Point ID', 'Data type', 'OPC type', 'Access',
+                'Value NodeId', 'Timestamp NodeId', 'Setpoint NodeId', 'WriteStatus NodeId', 'Browse path'])
+    for r in opc.address_rows(monitor.state['points']):
+        w.writerow([r['logger_name'], r['gateway_id'], r['device_name'], r['point_name'], r['point_id'], r['data_type'],
+                    r['opc_type'], 'Read/Write' if r['writable'] else 'Read', r['value_node'], r['timestamp_node'],
+                    r['setpoint_node'] or '', r['write_status_node'] or '', r['browse_path']])
+    return app.response_class('\ufeff' + buf.getvalue(), mimetype='text/csv',
+                              headers={'Content-Disposition': 'attachment; filename=flxin_rc_opc_points.csv'})
+
+
 # ---------------------------------------------------------------- startup
 def init_local_db():
     with app.app_context():
