@@ -16,7 +16,7 @@ its live values there and picks up write requests. Flxin RC sits on the same dat
                                                               \-> Web GUI (browser)
 ```
 
-Tables (created by Flxin RC on first connection; the loggers use the same definitions):
+Tables (built from *Settings > Database > Build tables*; the loggers use the same definitions):
 
 | Table | Written by | Purpose |
 |---|---|---|
@@ -68,7 +68,8 @@ Settings, the user database and the event log are stored in `instance/` (not in 
 ## First setup
 
 1. **Database**: create an empty PostgreSQL database (e.g. `flxin_rc`) and a user, then enter them
-   under *Settings > Database* and press *Test connection*. Flxin RC creates the tables.
+   under *Settings > Database*, press *Test connection*, save, then press *Build tables*.
+   A popup shows each step. Building only adds missing tables and columns; it never deletes data.
 2. **Loggers**: on each logger open *SQL Integration*: select PostgreSQL, enter the connection,
    enable it, then enable *Cloud Sync* and set the heartbeat. Copy the logger's **Gateway ID**.
 3. In Flxin RC press **Register logger** and paste the Gateway ID. The logger appears online at

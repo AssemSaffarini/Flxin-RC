@@ -1,6 +1,7 @@
 """Access to the shared PostgreSQL database that the Flxin DL101 loggers sync with.
 
-Tables (same definitions as the logger's Cloud Sync, so either side can create them):
+Tables (same definitions as the logger's Cloud Sync, so either side can create them;
+Flxin RC builds them on request from the Database page):
   gateways            - loggers allowed to sync (managed by Flxin RC)
   live_points         - one row per point per logger; rc_write = 1 means "RC asked for a write"
   gateway_heartbeats  - one row per logger, updated every heartbeat
@@ -55,7 +56,11 @@ gateway_heartbeats = Table(
     Column('status', String(255)),
 )
 
-_GATEWAY_EXTRA_COLUMNS = {'name': 'VARCHAR(255)', 'description': 'VARCHAR(255)', 'created_at': 'TIMESTAMP'}
+REQUIRED_TABLES = (gateways, live_points, gateway_heartbeats)
+
+
+class TablesNotReady(Exception):
+    """The database is reachable but the Flxin tables are missing or incomplete."""
 
 
 class RemoteDB:
@@ -64,7 +69,6 @@ class RemoteDB:
         self.engine = None
         self.url = None
         self._tables_ready = False
-        self._gateway_cols = None
 
     # ---------------- connection ----------------
     def configure(self, url):
@@ -82,7 +86,6 @@ class RemoteDB:
             self.engine = create_engine(url, **kwargs)
             self.url = url
             self._tables_ready = False
-            self._gateway_cols = None
 
     @staticmethod
     def test(url):
@@ -100,20 +103,83 @@ class RemoteDB:
         finally:
             eng.dispose()
 
+    # ---------------- tables ----------------
+    def inspect_tables(self):
+        """Per required table: {'name', 'exists', 'missing_columns', 'rows'}."""
+        insp = inspect(self.engine)
+        existing = set(insp.get_table_names())
+        out = []
+        with self.engine.connect() as conn:
+            for t in REQUIRED_TABLES:
+                info = {'name': t.name, 'exists': t.name in existing, 'missing_columns': [], 'rows': None}
+                if info['exists']:
+                    cols = {c['name'] for c in insp.get_columns(t.name)}
+                    info['missing_columns'] = [c.name for c in t.columns if c.name not in cols]
+                    info['rows'] = conn.execute(text(f'SELECT COUNT(*) FROM {t.name}')).scalar()
+                out.append(info)
+        return out
+
     def ensure_tables(self):
-        """Create missing tables; add RC columns to a gateways table created by hand."""
+        """Check (not create) that the tables exist. They are built from the Database page."""
         with self._lock:
             if self._tables_ready:
                 return
-            md.create_all(self.engine)
-            cols = {c['name'] for c in inspect(self.engine).get_columns('gateways')}
-            with self.engine.begin() as conn:
-                for col, ddl in _GATEWAY_EXTRA_COLUMNS.items():
-                    if col not in cols:
-                        conn.execute(text(f'ALTER TABLE gateways ADD COLUMN {col} {ddl}'))
-                        cols.add(col)
-            self._gateway_cols = cols
+            problems = []
+            for info in self.inspect_tables():
+                if not info['exists']:
+                    problems.append(f"{info['name']} missing")
+                elif info['missing_columns']:
+                    problems.append(f"{info['name']} needs columns {', '.join(info['missing_columns'])}")
+            if problems:
+                raise TablesNotReady('Database tables are not built (' + '; '.join(problems) +
+                                     '). Open Settings > Database and click Build tables.')
             self._tables_ready = True
+
+    def build_tables(self, step):
+        """Create missing tables and columns, reporting progress.
+        step(label, status, detail='') is called with status 'running', 'done', 'skipped' or 'error'.
+        Existing tables and data are never dropped or changed."""
+        with self._lock:
+            step('Connect to the database', 'running')
+            with self.engine.connect() as conn:
+                version = ''
+                if self.engine.dialect.name == 'postgresql':
+                    version = (conn.execute(text('SELECT version()')).scalar() or '').split(',')[0]
+            step('Connect to the database', 'done', version or self.engine.dialect.name)
+
+            for t in REQUIRED_TABLES:
+                label = f'Table {t.name}'
+                step(label, 'running')
+                insp = inspect(self.engine)
+                if t.name not in insp.get_table_names():
+                    t.create(self.engine)
+                    step(label, 'done', f'Created ({len(t.columns)} columns)')
+                    continue
+                cols = {c['name'] for c in insp.get_columns(t.name)}
+                missing = [c for c in t.columns if c.name not in cols]
+                if not missing:
+                    step(label, 'skipped', 'Already exists, nothing to change')
+                    continue
+                with self.engine.begin() as conn:
+                    for c in missing:
+                        ddl = c.type.compile(dialect=self.engine.dialect)
+                        default = ''
+                        if c.server_default is not None:
+                            default = f' DEFAULT {c.server_default.arg.text}'
+                        nullable = '' if c.nullable or not default else ' NOT NULL'
+                        conn.execute(text(f'ALTER TABLE {t.name} ADD COLUMN {c.name} {ddl}{default}{nullable}'))
+                step(label, 'done', 'Already exists; added column(s) ' + ', '.join(c.name for c in missing))
+
+            step('Verify tables', 'running')
+            self._tables_ready = False
+            infos = self.inspect_tables()
+            bad = [i['name'] for i in infos if not i['exists'] or i['missing_columns']]
+            if bad:
+                step('Verify tables', 'error', 'Still incomplete: ' + ', '.join(bad))
+                raise TablesNotReady('Tables still incomplete: ' + ', '.join(bad))
+            self._tables_ready = True
+            step('Verify tables', 'done', ', '.join(f"{i['name']} ({i['rows']} rows)" for i in infos))
+            return infos
 
     # ---------------- reads ----------------
     def snapshot(self):

@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 
 import config_store
+from remote_db import TablesNotReady
 
 BOOL_TYPES = ('bool', 'boolean')
 
@@ -31,7 +32,7 @@ class Monitor:
         self.remote = remote
         self.log_event = log_event            # log_event(level, category, message, gateway_id=None, username=None)
         self.listeners = []                   # callables(state) run after every refresh (OPC server)
-        self.state = {'db': {'connected': False, 'error': 'Not checked yet', 'last_ok': None, 'cycle_ms': None,
+        self.state = {'db': {'connected': False, 'tables_ready': False, 'error': 'Not checked yet', 'last_ok': None, 'cycle_ms': None,
                              'url': ''},
                       'loggers': {}, 'points': {}, 'refreshed_at': None}
         self._observed = {}                   # gateway_id -> (last_seen value, RC time it changed)
@@ -80,13 +81,23 @@ class Monitor:
         try:
             self.remote.configure(config_store.database_url(cfg['db']))
             gws, hbs, pts = self.remote.snapshot()
+        except TablesNotReady as e:
+            msg = str(e)
+            if prev['db'].get('tables_ready', True) or self._first_tick:
+                self.log_event('warning', 'database', f'Connected to {url_masked}, but the tables are not built yet')
+            self.state = {'db': {'connected': True, 'tables_ready': False, 'error': msg,
+                                 'last_ok': fmt(datetime.now()), 'cycle_ms': None, 'url': url_masked},
+                          'loggers': {}, 'points': {}, 'refreshed_at': fmt(datetime.now())}
+            self._first_tick = False
+            self._notify()
+            return
         except Exception as e:
             msg = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
             if prev['db']['connected'] or self._first_tick:
                 self.log_event('error', 'database', f'Database connection failed ({url_masked}): {msg}')
             # keep the last known state; the GUI/OPC show it as unknown while db_unreachable is set
             loggers = {gid: dict(lg, db_unreachable=True) for gid, lg in prev['loggers'].items()}
-            self.state = {'db': {'connected': False, 'error': msg, 'last_ok': prev['db'].get('last_ok'),
+            self.state = {'db': {'connected': False, 'tables_ready': prev['db'].get('tables_ready', False), 'error': msg, 'last_ok': prev['db'].get('last_ok'),
                                  'cycle_ms': None, 'url': url_masked},
                           'loggers': loggers, 'points': prev['points'], 'refreshed_at': fmt(datetime.now())}
             self._first_tick = False
@@ -162,7 +173,7 @@ class Monitor:
                 points[key] = p
 
         self._log_changes(prev, loggers, points)
-        self.state = {'db': {'connected': True, 'error': None, 'last_ok': fmt(now),
+        self.state = {'db': {'connected': True, 'tables_ready': True, 'error': None, 'last_ok': fmt(now),
                              'cycle_ms': int((time.time() - started) * 1000), 'url': url_masked},
                       'loggers': loggers, 'points': points, 'refreshed_at': fmt(now)}
         self._first_tick = False

@@ -62,15 +62,48 @@
         </form>
     </div>
 </div>
-<div class="card">
-    <div class="card-header">Tables</div>
+<div class="card" id="tables-card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Tables</span>
+        <span id="tables-badge" class="badge bg-secondary">Checking...</span>
+    </div>
     <div class="card-body small">
-        <p>Flxin RC creates these tables when it first connects (the loggers create the same ones):</p>
-        <ul class="mb-0">
-            <li><code>gateways</code>: loggers allowed to sync, managed from the Loggers page.</li>
-            <li><code>live_points</code>: one row per point per logger. The logger publishes values; Flxin RC sets <code>value</code> and <code>rc_write = 1</code> together to request a write.</li>
-            <li><code>gateway_heartbeats</code>: one row per logger, updated at every heartbeat.</li>
-        </ul>
+        <p>Flxin RC and the loggers use three tables in this database. Build them once after connecting to a new database.
+           Building only adds what is missing: existing tables and data are never deleted or changed.</p>
+        <table class="table table-sm align-middle mb-3" style="max-width:720px">
+            <thead><tr><th>Table</th><th>Used for</th><th>Status</th><th class="text-end">Rows</th></tr></thead>
+            <tbody>
+                <tr data-table="gateways"><td><code>gateways</code></td><td>Loggers allowed to sync (Loggers page)</td><td class="st">-</td><td class="rows text-end">-</td></tr>
+                <tr data-table="live_points"><td><code>live_points</code></td><td>One row per point per logger; values and write requests</td><td class="st">-</td><td class="rows text-end">-</td></tr>
+                <tr data-table="gateway_heartbeats"><td><code>gateway_heartbeats</code></td><td>One row per logger, updated every heartbeat</td><td class="st">-</td><td class="rows text-end">-</td></tr>
+            </tbody>
+        </table>
+        <div id="tables-error" class="alert alert-danger d-none"></div>
+        <div class="d-flex align-items-center gap-2">
+            <button class="btn btn-success" type="button" id="build-btn" disabled><i class="bi bi-hammer"></i> Build tables</button>
+            <button class="btn btn-outline-secondary btn-sm" type="button" id="tables-refresh"><i class="bi bi-arrow-clockwise"></i> Check again</button>
+            <span id="build-hint" class="text-muted"></span>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="build-modal" tabindex="-1" aria-labelledby="build-modal-title" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="build-modal-title"><i class="bi bi-hammer"></i> Building database tables</h5>
+            </div>
+            <div class="modal-body">
+                <div class="progress mb-3" role="progressbar" aria-label="Build progress" style="height:8px">
+                    <div class="progress-bar progress-bar-striped progress-bar-animated" id="build-progress" style="width:0%"></div>
+                </div>
+                <ul class="list-unstyled mb-0" id="build-steps"></ul>
+                <div id="build-result" class="mt-3"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-primary" id="build-close" data-bs-dismiss="modal" disabled>Close</button>
+            </div>
+        </div>
     </div>
 </div>
 {% endblock %}
@@ -83,9 +116,91 @@ document.getElementById('test-btn').addEventListener('click', () => {
     out.innerHTML = '<div class="text-muted">Testing...</div>';
     fetch('{{ url_for("database_test") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN}, body: JSON.stringify(body)})
         .then(r => r.json()).then(r => {
-            out.innerHTML = r.success ? '<div class="alert alert-success mb-0">' + esc(r.message) + '</div>'
+            if (r.success && !formDirty()) loadTables();
+            out.innerHTML = r.success ? '<div class="alert alert-success mb-0">' + esc(r.message) +
+                                        (formDirty() ? ' &middot; Save these settings, then build the tables below.' : '') + '</div>'
                                       : '<div class="alert alert-danger mb-0">' + esc(r.error) + '</div>';
         }).catch(e => out.innerHTML = '<div class="alert alert-danger mb-0">' + esc(e) + '</div>');
 });
+
+// ---------------- tables + build ----------------
+const BUILD_TOTAL = 5;  // connect, 3 tables, verify
+const buildBtn = document.getElementById('build-btn'), hint = document.getElementById('build-hint');
+const dbForm = document.getElementById('db-form');
+const savedForm = new URLSearchParams(new FormData(dbForm)).toString();
+function formDirty() { return new URLSearchParams(new FormData(dbForm)).toString() !== savedForm; }
+
+function loadTables() {
+    const badge = document.getElementById('tables-badge'), err = document.getElementById('tables-error');
+    badge.className = 'badge bg-secondary'; badge.textContent = 'Checking...';
+    buildBtn.disabled = true;
+    return fetch('{{ url_for("database_tables") }}').then(r => r.json()).then(r => {
+        if (!r.success) {
+            err.textContent = 'Cannot check the tables: ' + r.error; err.classList.remove('d-none');
+            badge.className = 'badge bg-danger'; badge.textContent = 'Not connected';
+            document.querySelectorAll('#tables-card tr[data-table] .st, #tables-card tr[data-table] .rows').forEach(td => td.textContent = '-');
+            hint.textContent = 'Connect to the database first (save the connection settings above).';
+            return;
+        }
+        err.classList.add('d-none');
+        r.tables.forEach(t => {
+            const tr = document.querySelector('#tables-card tr[data-table="' + t.name + '"]');
+            if (!tr) return;
+            tr.querySelector('.st').innerHTML = !t.exists ? '<span class="text-danger"><i class="bi bi-x-circle"></i> Missing</span>'
+                : t.missing_columns.length ? '<span class="text-warning"><i class="bi bi-exclamation-circle"></i> Missing column(s): ' + esc(t.missing_columns.join(', ')) + '</span>'
+                : '<span class="text-success"><i class="bi bi-check-circle"></i> OK</span>';
+            tr.querySelector('.rows').textContent = t.rows == null ? '-' : t.rows.toLocaleString();
+        });
+        badge.className = 'badge ' + (r.ready ? 'bg-success' : 'bg-warning text-dark');
+        badge.textContent = r.ready ? 'Ready' : 'Not built';
+        buildBtn.disabled = false;
+        buildBtn.className = 'btn ' + (r.ready ? 'btn-outline-success' : 'btn-success');
+        hint.textContent = r.ready ? 'All tables are in place. Building again only checks them.' : 'Click Build tables to create what is missing.';
+    }).catch(e => { err.textContent = String(e); err.classList.remove('d-none'); });
+}
+
+const stepIcon = {running: '<span class="spinner-border spinner-border-sm text-primary"></span>',
+                  done: '<i class="bi bi-check-circle-fill text-success"></i>',
+                  skipped: '<i class="bi bi-check-circle text-secondary"></i>',
+                  error: '<i class="bi bi-x-circle-fill text-danger"></i>'};
+function renderJob(job) {
+    document.getElementById('build-steps').innerHTML = job.steps.map(s =>
+        '<li class="d-flex gap-2 mb-2"><span style="width:1.2rem">' + (stepIcon[s.status] || '') + '</span><div><div class="fw-semibold">' +
+        esc(s.label) + '</div>' + (s.detail ? '<div class="small text-muted">' + esc(s.detail) + '</div>' : '') + '</div></li>').join('');
+    const finished = job.steps.filter(s => s.status !== 'running').length;
+    const bar = document.getElementById('build-progress');
+    bar.style.width = (job.running ? Math.min(95, finished / BUILD_TOTAL * 100) : 100) + '%';
+    if (!job.running) {
+        bar.classList.remove('progress-bar-animated', 'progress-bar-striped');
+        bar.classList.toggle('bg-success', !!job.success); bar.classList.toggle('bg-danger', !job.success);
+        document.getElementById('build-result').innerHTML = job.success
+            ? '<div class="alert alert-success mb-0"><i class="bi bi-check-circle"></i> Database tables are ready. Loggers can now sync with this database.</div>'
+            : '<div class="alert alert-danger mb-0"><i class="bi bi-x-circle"></i> Build failed: ' + esc(job.error) + '</div>';
+        document.getElementById('build-close').disabled = false;
+        document.getElementById('build-modal-title').innerHTML = job.success
+            ? '<i class="bi bi-check-circle text-success"></i> Tables built' : '<i class="bi bi-x-circle text-danger"></i> Build failed';
+    }
+}
+function pollBuild(jobId) {
+    fetch('{{ url_for("database_build_status") }}').then(r => r.json()).then(r => {
+        renderJob(r.job);
+        if (r.job.running) setTimeout(() => pollBuild(jobId), 400); else loadTables();
+    }).catch(() => setTimeout(() => pollBuild(jobId), 1500));
+}
+buildBtn.addEventListener('click', () => {
+    if (formDirty()) { hint.innerHTML = '<span class="text-danger">You changed the connection settings: click Save first, then build.</span>'; return; }
+    const bar = document.getElementById('build-progress');
+    bar.className = 'progress-bar progress-bar-striped progress-bar-animated'; bar.style.width = '0%';
+    document.getElementById('build-steps').innerHTML = '<li class="text-muted"><span class="spinner-border spinner-border-sm"></span> Starting...</li>';
+    document.getElementById('build-result').innerHTML = '';
+    document.getElementById('build-close').disabled = true;
+    document.getElementById('build-modal-title').innerHTML = '<i class="bi bi-hammer"></i> Building database tables';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('build-modal')).show();
+    fetch('{{ url_for("database_build") }}', {method: 'POST', headers: {'X-CSRFToken': CSRF_TOKEN}})
+        .then(r => r.json()).then(r => { renderJob(r.job); pollBuild(r.job.id); })
+        .catch(e => renderJob({running: false, success: false, error: String(e), steps: []}));
+});
+document.getElementById('tables-refresh').addEventListener('click', loadTables);
+loadTables();
 </script>
 {% endblock %}

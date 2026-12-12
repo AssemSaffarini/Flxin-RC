@@ -19,7 +19,7 @@ import config_store
 from local_models import EventLog, User, db
 from monitor import Monitor, WriteRejected
 from opc_server import RCOpcServer
-from remote_db import RemoteDB
+from remote_db import RemoteDB, TablesNotReady
 
 APP_NAME = 'Flxin RC'
 APP_FULL_NAME = 'Flxin Remote Connect'
@@ -408,6 +408,77 @@ def database_test():
         return jsonify({'success': True, 'message': f'Connected: {info}'})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__})
+
+
+# ---- build tables (runs in the background; the Database page shows its steps in a popup)
+_build_lock = threading.Lock()
+_build_job = {'id': 0, 'running': False, 'success': None, 'error': None, 'steps': [], 'started': None,
+              'finished': None, 'username': None}
+
+
+def _build_step(label, status, detail=''):
+    steps = _build_job['steps']
+    for s in steps:
+        if s['label'] == label:
+            s.update(status=status, detail=detail)
+            return
+    steps.append({'label': label, 'status': status, 'detail': detail})
+
+
+def _run_build(url_masked, username):
+    try:
+        remote.configure(config_store.database_url(config_store.load()['db']))
+        remote.build_tables(_build_step)
+        _build_job['success'] = True
+        log_event('info', 'database', f'Database tables built ({url_masked})', username=username)
+    except Exception as e:
+        msg = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
+        for s in _build_job['steps']:
+            if s['status'] == 'running':
+                s.update(status='error', detail=msg)
+        _build_job.update(success=False, error=msg)
+        log_event('error', 'database', f'Building database tables failed ({url_masked}): {msg}', username=username)
+    finally:
+        _build_job.update(running=False, finished=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        monitor.refresh_now()
+
+
+@app.route('/settings/database/build', methods=['POST'])
+@login_required
+@role_required('admin')
+def database_build():
+    cfg = config_store.load()
+    with _build_lock:
+        if _build_job['running']:
+            return jsonify({'success': True, 'job': _build_job})
+        _build_job.update(id=_build_job['id'] + 1, running=True, success=None, error=None, steps=[],
+                          started=datetime.now().strftime('%Y-%m-%d %H:%M:%S'), finished=None,
+                          username=current_user.username)
+    threading.Thread(target=_run_build, args=(config_store.masked_url(cfg['db']), current_user.username),
+                     name='rc-build-tables', daemon=True).start()
+    return jsonify({'success': True, 'job': _build_job})
+
+
+@app.route('/settings/database/build/status')
+@login_required
+@role_required('admin')
+def database_build_status():
+    return jsonify({'success': True, 'job': _build_job})
+
+
+@app.route('/settings/database/tables')
+@login_required
+@role_required('admin')
+def database_tables():
+    """Current state of the Flxin tables in the saved database."""
+    try:
+        remote.configure(config_store.database_url(config_store.load()['db']))
+        infos = remote.inspect_tables()
+        return jsonify({'success': True, 'tables': infos,
+                        'ready': all(i['exists'] and not i['missing_columns'] for i in infos)})
+    except Exception as e:
+        msg = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
+        return jsonify({'success': False, 'error': msg})
 
 
 @app.route('/settings/opc', methods=['GET', 'POST'])

@@ -78,11 +78,12 @@ function statusCell(l, dbOk) {
 function refresh() {
     fetch('{{ url_for("api_state") }}').then(r => r.json()).then(s => {
         setNavStatus(s.db, s.opc);
-        const dbOk = s.db.connected;
+        const dbOk = s.db.connected && s.db.tables_ready !== false;
         const alert = document.getElementById('db-alert');
         alert.classList.toggle('d-none', dbOk);
-        if (!dbOk) alert.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Database not connected: ' + esc(s.db.error) +
-            {% if current_user.role == 'admin' %}' &middot; <a href="{{ url_for("database_settings") }}">Database settings</a>'{% else %}''{% endif %};
+        if (!dbOk) alert.innerHTML = '<i class="bi bi-exclamation-triangle"></i> ' +
+            (s.db.connected ? 'Connected, but the database tables are not built yet.' : 'Database not connected: ' + esc(s.db.error)) +
+            {% if current_user.role == 'admin' %}' &middot; <a href="{{ url_for("database_settings") }}">' + (s.db.connected ? 'Build tables' : 'Database settings') + '</a>'{% else %}''{% endif %};
         const L = s.loggers;
         document.getElementById('st-total').textContent = L.length;
         document.getElementById('st-online').textContent = L.filter(l => l.online && dbOk).length;
