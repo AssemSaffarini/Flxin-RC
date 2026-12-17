@@ -1,0 +1,344 @@
+{% extends "base.html" %}
+
+{% block title %}Remote Access{% endblock %}
+
+{% block content %}
+<h3 class="mb-3"><i class="bi bi-cloud-arrow-up"></i> Remote Access</h3>
+<p class="text-muted">
+    Reach Flxin RC from anywhere at your own address, for example <code>https://rc.yourdomain.com</code>.
+    Flxin RC opens an outbound Cloudflare Tunnel, so no port forwarding, fixed IP or firewall change is needed.
+</p>
+
+<!-- ===================== status ===================== -->
+<div class="card mb-4">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-activity"></i> Status</span>
+        <button class="btn btn-sm btn-outline-secondary" id="ra-refresh"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
+    </div>
+    <div class="card-body">
+        <div class="row g-3">
+            <div class="col-md-6">
+                <table class="table table-sm mb-0">
+                    <tr><th style="width:40%">Public address</th>
+                        <td id="ra-url">{% if public_url %}<a href="{{ public_url }}" target="_blank" rel="noopener">{{ public_url }}</a>{% else %}<span class="text-muted">Not set up</span>{% endif %}</td></tr>
+                    <tr><th>Tunnel (Cloudflare)</th><td><span class="badge bg-secondary" id="ra-tunnel">-</span> <span class="small text-muted" id="ra-conns"></span></td></tr>
+                    <tr><th>Tunnel in Flxin RC</th><td><span class="badge bg-secondary" id="ra-service">-</span> <span class="small text-muted" id="ra-local-conns"></span></td></tr>
+                    <tr><th>Login (Cloudflare Access)</th><td id="ra-access">-</td></tr>
+                </table>
+            </div>
+            <div class="col-md-6">
+                <table class="table table-sm mb-0">
+                    <tr><th style="width:40%">Mode</th><td id="ra-mode">-</td></tr>
+                    <tr><th>Tunnel</th><td><code id="ra-tname">-</code></td></tr>
+                    <tr><th>cloudflared</th><td id="ra-version">-</td></tr>
+                    <tr><th>Connected since</th><td id="ra-since">-</td></tr>
+                </table>
+            </div>
+        </div>
+        <div class="alert alert-danger small mt-3 mb-0 d-none" id="ra-error"></div>
+        <div class="d-flex flex-wrap gap-2 mt-3">
+            <button class="btn btn-sm btn-outline-success ra-svc" data-action="start"><i class="bi bi-play-fill"></i> Start</button>
+            <button class="btn btn-sm btn-outline-warning ra-svc" data-action="stop"><i class="bi bi-stop-fill"></i> Stop</button>
+            <button class="btn btn-sm btn-outline-primary ra-svc" data-action="restart"><i class="bi bi-arrow-repeat"></i> Restart</button>
+            <button class="btn btn-sm btn-outline-secondary" id="ra-log-btn"><i class="bi bi-journal-text"></i> Tunnel log</button>
+            <button class="btn btn-sm btn-outline-danger ms-auto" id="ra-remove"><i class="bi bi-trash"></i> Remove remote access</button>
+        </div>
+        <pre class="bg-light border rounded small p-2 mt-3 d-none" id="ra-log" style="max-height:300px;overflow:auto;white-space:pre-wrap"></pre>
+    </div>
+</div>
+
+<!-- ===================== setup ===================== -->
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-gear"></i> Setup</div>
+    <div class="card-body">
+        <fieldset>
+        <div class="mb-3">
+            <label class="form-label fw-semibold d-block">Set up using</label>
+            <div class="form-check form-check-inline">
+                <input class="form-check-input" type="radio" name="ra_mode" id="ra_mode_api" value="api" {% if ra.mode != 'token' %}checked{% endif %}>
+                <label class="form-check-label" for="ra_mode_api">Cloudflare API token (fully automatic)</label>
+            </div>
+            <div class="form-check form-check-inline">
+                <input class="form-check-input" type="radio" name="ra_mode" id="ra_mode_token" value="token" {% if ra.mode == 'token' %}checked{% endif %}>
+                <label class="form-check-label" for="ra_mode_token">Tunnel token (tunnel made in the Cloudflare dashboard)</label>
+            </div>
+        </div>
+
+        <!-- API mode -->
+        <div id="ra-api-fields">
+            <div class="row g-3">
+                <div class="col-md-6">
+                    <label class="form-label" for="ra_api_token">Cloudflare API token</label>
+                    <div class="input-group">
+                        <input type="password" class="form-control" id="ra_api_token" autocomplete="new-password"
+                               placeholder="{{ ('Saved. Leave empty to keep it (' ~ api_token_mask ~ ')') if api_token_mask else 'Paste the API token' }}">
+                        <button class="btn btn-outline-secondary" type="button" id="ra_show_api" title="Show"><i class="bi bi-eye"></i></button>
+                    </div>
+                    <div class="form-text">Needs a <b>Zone policy</b> (DNS: Edit, Zone: Read) and an <b>Account policy</b>
+                        (Cloudflare Tunnel: Edit, plus Access: Apps and Policies: Edit for the login). See the help below.</div>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label" for="ra_subdomain">Subdomain</label>
+                    <input type="text" class="form-control" id="ra_subdomain" placeholder="site1" value="{{ ra.subdomain or '' }}">
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label" for="ra_domain">Domain</label>
+                    <input type="text" class="form-control" id="ra_domain" placeholder="yourdomain.com" value="{{ ra.domain or '' }}">
+                </div>
+            </div>
+            <div class="mt-2 small">Flxin RC will be at <code id="ra-preview">https://…</code>
+                &nbsp;·&nbsp; Tunnel name in Cloudflare: <code>{{ tunnel_name }}</code></div>
+            <div class="form-check mt-2">
+                <input class="form-check-input" type="checkbox" id="ra_replace_dns">
+                <label class="form-check-label" for="ra_replace_dns">Replace an existing DNS record with this name</label>
+                <div class="form-text mt-0">Leave unticked unless you are sure the name is not used by a logger or another website.</div>
+            </div>
+
+            <hr>
+            <div class="form-check form-switch">
+                <input class="form-check-input" type="checkbox" id="ra_access_enabled" {% if ra.access_enabled or not ra.tunnel_id %}checked{% endif %}>
+                <label class="form-check-label fw-semibold" for="ra_access_enabled">Require a Cloudflare login before the Flxin RC page (recommended)</label>
+            </div>
+            <div class="form-text mb-2">Cloudflare asks for an email address and sends a one-time code. Only the emails below get
+                through, then they still log in to Flxin RC as usual. Without it, anyone who finds the address sees the Flxin RC login page.</div>
+            <div id="ra-access-fields">
+                <label class="form-label" for="ra_access_emails">Allowed emails</label>
+                <textarea class="form-control" id="ra_access_emails" rows="2" placeholder="you@company.com, colleague@company.com, @company.com">{{ ra.access_emails or '' }}</textarea>
+                <div class="form-text">Separate with commas or new lines. <code>@company.com</code> allows everyone with that email domain.</div>
+            </div>
+        </div>
+
+        <!-- token mode -->
+        <div id="ra-token-fields">
+            <div class="row g-3">
+                <div class="col-md-8">
+                    <label class="form-label" for="ra_tunnel_token">Tunnel token</label>
+                    <div class="input-group">
+                        <input type="password" class="form-control" id="ra_tunnel_token" autocomplete="new-password"
+                               placeholder="{{ ('Saved. Leave empty to keep it (' ~ tunnel_token_mask ~ ')') if tunnel_token_mask else 'eyJhIjoi… (you can paste the whole install command)' }}">
+                        <button class="btn btn-outline-secondary" type="button" id="ra_show_tok" title="Show"><i class="bi bi-eye"></i></button>
+                    </div>
+                    <div class="form-text">This token can only run this one tunnel; no access to the rest of your Cloudflare account is stored here.</div>
+                </div>
+                <div class="col-md-4">
+                    <label class="form-label" for="ra_public_url">Address (for display)</label>
+                    <input type="text" class="form-control" id="ra_public_url" placeholder="site1.yourdomain.com" value="{{ ra.hostname if ra.mode == 'token' and ra.hostname else '' }}">
+                </div>
+            </div>
+            <div class="form-text">In Cloudflare (<b>Networking → Tunnels</b> → your tunnel → <b>Routes</b>), add a <b>Published application</b> route whose Service URL is
+                <code id="ra-local-hint">HTTP → localhost:80</code>.</div>
+        </div>
+
+        <details class="mt-3">
+            <summary class="small">Advanced</summary>
+            <div class="row mt-2"><div class="col-md-4">
+                <label class="form-label" for="ra_local_service">Local address of Flxin RC</label>
+                <input type="text" class="form-control" id="ra_local_service" value="{{ ra.local_service or default_service }}">
+                <div class="form-text">Where the tunnel sends visitors, inside the container.</div>
+            </div></div>
+        </details>
+
+        <div class="mt-3">
+            <button class="btn btn-primary" id="ra-connect"><i class="bi bi-plug"></i>
+                {% if ra.tunnel_token %}Save and reconnect{% else %}Connect{% endif %}</button>
+        </div>
+        </fieldset>
+    </div>
+</div>
+
+<!-- ===================== help ===================== -->
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-question-circle"></i> Help</div>
+    <div class="card-body small">
+        <h6>Create the API token</h6>
+        <ol>
+            <li>In the Cloudflare dashboard open the API tokens page: <b>My Profile → API Tokens</b>, or in the new
+                Settings view: profile icon → <b>Settings → User settings → API credentials → API tokens</b>.</li>
+            <li>Select <b>Create token</b>, give it a name (for example <i>Flxin RC</i>; the token made for the loggers works too) and choose <b>Start from scratch</b>.</li>
+            <li>Add a <b>Zone policy</b>: Include → specific zone → <b>your domain</b>. Permissions:
+                <b>DNS: Edit</b> and <b>Zone: Read</b>.</li>
+            <li>Add an <b>Account policy</b>: Include → <b>your account</b>. Permissions:
+                <b>Cloudflare Tunnel: Edit</b> and, for the login, <b>Access: Apps and Policies: Edit</b>.
+                The tunnel permission only exists in an Account policy; without it the tunnel step fails with
+                <i>Authentication error</i>.</li>
+            <li>Leave <b>Client IP address filtering</b> empty (the 4G address keeps changing). Token expiration is up to you.</li>
+            <li>Select <b>Continue to summary</b>. It should list two blocks: your domain and your account.
+                Select <b>Create token</b> and copy it (it starts with <code>cfut_</code>). Cloudflare shows it only once.</li>
+        </ol>
+        <p>An existing token can be changed later from the same page (<b>Edit</b>); the token value stays the same.</p>
+        <h6>Login (Cloudflare Access)</h6>
+        <p>The login uses Cloudflare Zero Trust. Open <b>Zero Trust</b> in the dashboard once to choose a team name and the
+            Free plan (up to 50 users). The one-time email code login needs no other setup. The application Flxin RC creates
+            appears under <b>Zero Trust → Access controls → Applications</b>.</p>
+        <h6>Tunnel token mode</h6>
+        <ol>
+            <li>In the dashboard go to <b>Networking → Tunnels</b> and select <b>Create a tunnel</b>. Name it, then <b>Create Tunnel</b>.</li>
+            <li>Choose <b>Debian</b> (or your OS) and copy the install command. Paste the whole command, or just the long
+                <code>eyJ…</code> token from it, into the token box above and select Connect. Do not run the command yourself.</li>
+            <li>Open the tunnel → <b>Routes</b> tab → <b>Add route → Published application</b>. Enter the subdomain, pick your
+                domain and set the Service URL to <code>{{ default_service }}</code>.</li>
+            <li>To add a login, create an application under <b>Zero Trust → Access controls → Applications</b>.</li>
+        </ol>
+        <p>Use this mode if you do not want an API token stored in Flxin RC; the tunnel token can only run that one tunnel.</p>
+        <h6>Notes</h6>
+        <ul class="mb-0">
+            <li>The tunnel runs inside Flxin RC: it starts again when the container starts and reconnects by itself.</li>
+            <li>Only the web GUI goes through the tunnel. OPC UA clients still connect to the PC directly
+                (<code>opc.tcp://&lt;pc&gt;:{{ rc_opc_port }}</code>); OPC UA cannot go through a web route.</li>
+            <li><b>Remove remote access</b> stops the tunnel and, in API token mode, deletes the tunnel, the DNS record and the login.</li>
+        </ul>
+    </div>
+</div>
+
+<!-- ===================== progress popup ===================== -->
+<div class="modal fade" id="ra-modal" tabindex="-1" data-bs-backdrop="static" aria-labelledby="ra-modal-title" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="ra-modal-title">Connecting</h5>
+            </div>
+            <div class="modal-body">
+                <ul class="list-unstyled mb-0" id="ra-steps"></ul>
+                <div class="mt-3" id="ra-result"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-primary" id="ra-modal-close" data-bs-dismiss="modal" disabled>Close</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const CSRF = CSRF_TOKEN;
+    const $ = id => document.getElementById(id);
+    const esc = s => { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; };
+    const post = (url, body) => fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF},
+                                            body: JSON.stringify(body || {})}).then(r => r.json());
+
+    // ---- form
+    const mode = () => $('ra_mode_token').checked ? 'token' : 'api';
+    function syncMode() {
+        $('ra-api-fields').style.display = mode() === 'api' ? '' : 'none';
+        $('ra-token-fields').style.display = mode() === 'token' ? '' : 'none';
+    }
+    function syncPreview() {
+        const s = $('ra_subdomain').value.trim().toLowerCase(), d = $('ra_domain').value.trim().toLowerCase();
+        $('ra-preview').textContent = 'https://' + (s || 'subdomain') + '.' + (d || 'yourdomain.com');
+        const loc = $('ra_local_service').value.trim() || '{{ default_service }}';
+        $('ra-local-hint').textContent = loc.replace(/^(https?):\/\//, (m, p) => p.toUpperCase() + ' → ');
+    }
+    const syncAccess = () => $('ra-access-fields').style.display = $('ra_access_enabled').checked ? '' : 'none';
+    document.querySelectorAll('input[name="ra_mode"]').forEach(r => r.addEventListener('change', syncMode));
+    ['ra_subdomain', 'ra_domain', 'ra_local_service'].forEach(id => $(id).addEventListener('input', syncPreview));
+    $('ra_access_enabled').addEventListener('change', syncAccess);
+    [['ra_show_api', 'ra_api_token'], ['ra_show_tok', 'ra_tunnel_token']].forEach(([b, i]) =>
+        $(b).addEventListener('click', () => $(i).type = $(i).type === 'password' ? 'text' : 'password'));
+    syncMode(); syncPreview(); syncAccess();
+
+    // ---- status
+    const badge = (el, text, cls) => { el.textContent = text; el.className = 'badge ' + cls; };
+    function refresh() {
+        fetch('{{ url_for("remote_access_status") }}').then(r => r.json()).then(s => {
+            $('ra-url').innerHTML = s.url ? '<a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.url) + '</a>'
+                                          : '<span class="text-muted">Not set up</span>';
+            const p = s.process || {};
+            const svc = {connected: ['connected', 'bg-success'], starting: ['starting', 'bg-warning text-dark'],
+                         reconnecting: ['reconnecting', 'bg-warning text-dark'], failed: ['failed, retrying', 'bg-danger'],
+                         stopped: ['stopped', 'bg-secondary']}[p.state] || [p.state || '-', 'bg-secondary'];
+            $('ra-local-conns').textContent = p.connections ? p.connections + ' connection(s)' : '';
+            badge($('ra-service'), svc[0], svc[1]);
+            if (s.mode === 'token') {
+                badge($('ra-tunnel'), s.configured ? 'see Cloudflare dashboard' : 'not set up', 'bg-secondary');
+                $('ra-conns').textContent = '';
+            } else {
+                const t = {healthy: 'bg-success', degraded: 'bg-warning text-dark', down: 'bg-danger', inactive: 'bg-secondary'}[s.tunnel_status] || 'bg-secondary';
+                badge($('ra-tunnel'), s.tunnel_status || (s.configured ? 'unknown' : 'not set up'), t);
+                $('ra-conns').textContent = s.connections.length ? s.connections.length + ' connection(s): ' +
+                    [...new Set(s.connections.map(c => c.colo))].join(', ') : (s.cloud_error ? s.cloud_error : '');
+            }
+            $('ra-access').innerHTML = s.mode === 'token' ? '<span class="text-muted">Managed in the Cloudflare dashboard</span>' :
+                (!s.configured ? '-' : s.access_enabled ? '<span class="badge bg-success">on</span>' : '<span class="badge bg-warning text-dark">off</span>');
+            $('ra-mode').textContent = s.mode === 'token' ? 'Tunnel token' : 'API token';
+            $('ra-tname').textContent = s.tunnel_name || s.tunnel_id || '-';
+            $('ra-version').textContent = s.cloudflared || 'missing: rebuild the Docker image';
+            $('ra-since').textContent = s.connected_at || '-';
+            $('ra-error').classList.toggle('d-none', !s.last_error);
+            $('ra-error').textContent = s.last_error ? 'Last attempt failed: ' + s.last_error : '';
+        }).catch(() => {});
+    }
+    $('ra-refresh').addEventListener('click', refresh);
+    refresh();
+    setInterval(refresh, 15000);
+
+    // ---- progress popup
+    const modal = new bootstrap.Modal($('ra-modal'));
+    const icon = {pending: '<i class="bi bi-circle text-muted"></i>', running: '<span class="spinner-border spinner-border-sm text-primary"></span>',
+                  ok: '<i class="bi bi-check-circle-fill text-success"></i>', error: '<i class="bi bi-x-circle-fill text-danger"></i>',
+                  skipped: '<i class="bi bi-dash-circle text-muted"></i>'};
+    function renderJob(j) {
+        $('ra-steps').innerHTML = j.steps.map(s => '<li class="d-flex gap-2 mb-2"><span style="width:1.2rem">' + (icon[s.status] || '') +
+            '</span><div><div class="' + (s.status === 'pending' || s.status === 'skipped' ? 'text-muted' : 'fw-semibold') + '">' + esc(s.name) + '</div>' +
+            (s.detail ? '<div class="small ' + (s.status === 'error' ? 'text-danger' : 'text-muted') + '">' + esc(s.detail) + '</div>' : '') +
+            '</div></li>').join('');
+        if (j.running) { $('ra-result').innerHTML = ''; return; }
+        $('ra-modal-close').disabled = false;
+        if (j.ok && j.kind === 'connect') {
+            $('ra-result').innerHTML = '<div class="alert alert-success mb-0"><i class="bi bi-check-circle"></i> Remote access is on' +
+                (j.result.url ? ': <a href="' + esc(j.result.url) + '" target="_blank" rel="noopener">' + esc(j.result.url) + '</a>' +
+                 '<div class="small mt-1">A brand new address can take a minute or two to work everywhere.</div>' : '.') + '</div>';
+        } else if (j.ok) {
+            $('ra-result').innerHTML = '<div class="alert alert-success mb-0">Remote access removed.</div>';
+        } else {
+            $('ra-result').innerHTML = '<div class="alert alert-danger mb-0"><i class="bi bi-x-circle"></i> ' + esc(j.error) + '</div>';
+        }
+    }
+    function watchJob(title) {
+        $('ra-modal-title').textContent = title;
+        $('ra-modal-close').disabled = true;
+        $('ra-steps').innerHTML = ''; $('ra-result').innerHTML = '';
+        modal.show();
+        const tick = () => fetch('{{ url_for("remote_access_job") }}').then(r => r.json()).then(j => {
+            renderJob(j);
+            if (j.running) setTimeout(tick, 1000); else refresh();
+        }).catch(() => setTimeout(tick, 2000));
+        tick();
+    }
+    $('ra-modal').addEventListener('hidden.bs.modal', () => { if (!$('ra-modal-close').disabled) location.reload(); });
+
+    $('ra-connect').addEventListener('click', () => {
+        const body = {mode: mode(), local_service: $('ra_local_service').value};
+        if (mode() === 'api') Object.assign(body, {api_token: $('ra_api_token').value, domain: $('ra_domain').value,
+            subdomain: $('ra_subdomain').value, replace_dns: $('ra_replace_dns').checked,
+            access_enabled: $('ra_access_enabled').checked, access_emails: $('ra_access_emails').value});
+        else Object.assign(body, {tunnel_token: $('ra_tunnel_token').value, public_url: $('ra_public_url').value});
+        if (mode() === 'api' && !body.access_enabled &&
+            !confirm('Without the Cloudflare login, anyone who finds the address can reach the Flxin RC login page. Continue?')) return;
+        $('ra-connect').disabled = true;
+        post('{{ url_for("remote_access_connect") }}', body).then(r => {
+            if (r.success) watchJob('Connecting remote access'); else alert(r.error);
+        }).catch(e => alert(e)).finally(() => $('ra-connect').disabled = false);
+    });
+    $('ra-remove').addEventListener('click', () => {
+        if (!confirm('Remove remote access? The tunnel stops and, in API token mode, the tunnel, DNS record and login are deleted from Cloudflare.')) return;
+        post('{{ url_for("remote_access_remove") }}').then(r => {
+            if (r.success) watchJob('Removing remote access'); else alert(r.error);
+        }).catch(e => alert(e));
+    });
+    document.querySelectorAll('.ra-svc').forEach(b => b.addEventListener('click', () => {
+        if (b.dataset.action === 'stop' && !confirm('Stop the tunnel? You will lose remote access until it is started again, ' +
+            'so do not do this if you are connected through the tunnel right now.')) return;
+        b.disabled = true;
+        post('{{ url_for("remote_access_service") }}', {action: b.dataset.action})
+            .then(r => { if (!r.success) alert(r.error); refresh(); }).finally(() => b.disabled = false);
+    }));
+    $('ra-log-btn').addEventListener('click', () => {
+        const pre = $('ra-log');
+        pre.classList.remove('d-none'); pre.textContent = 'Loading…';
+        fetch('{{ url_for("remote_access_log") }}').then(r => r.json()).then(r => pre.textContent = r.log || '(no log yet)');
+    });
+});
+</script>
+{% endblock %}

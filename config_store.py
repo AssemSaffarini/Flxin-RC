@@ -46,6 +46,18 @@ DEFAULTS = {
     },
     'web_port': 8080,
     'event_retention': 50000,
+    # Remote access through a Cloudflare Tunnel (see cloudflare_tunnel.py)
+    'remote_access': {
+        'enabled': False,
+        'mode': 'api',              # 'api' or 'token'
+        'api_token': '',
+        'account_id': '', 'zone_id': '', 'domain': '', 'subdomain': '', 'hostname': '',
+        'local_service': '',        # empty = http://localhost:<web_port>
+        'tunnel_id': '', 'tunnel_name': '', 'tunnel_token': '', 'dns_record_id': '',
+        'access_enabled': False, 'access_emails': '', 'access_app_id': '', 'access_policy_id': '',
+        'install_id': '',           # random id so the tunnel name is unique per RC install
+        'connected_at': '', 'last_error': '',
+    },
 }
 
 _ENV = {  # env var -> (section, key, type)

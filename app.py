@@ -3,11 +3,13 @@
 Web GUI + OPC UA server on top of the PostgreSQL database that Flxin DL101 loggers sync with.
 Run:  python app.py      (web GUI on http://<pc>:8080, OPC UA on opc.tcp://<pc>:4840/flxinrc)
 """
+import json
 import logging
 import os
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timedelta
 from functools import wraps
 
@@ -15,6 +17,7 @@ from flask import Flask, flash, jsonify, redirect, render_template, request, url
 from flask_login import LoginManager, current_user, login_required, login_user, logout_user
 from flask_wtf.csrf import CSRFError, CSRFProtect
 
+import cloudflare_tunnel
 import config_store
 from local_models import EventLog, User, db
 from monitor import Monitor, WriteRejected
@@ -481,6 +484,378 @@ def database_tables():
         return jsonify({'success': False, 'error': msg})
 
 
+# ---------------------------------------------------------------- remote access (Cloudflare Tunnel)
+tunnel = cloudflare_tunnel.TunnelProcess(lambda level, msg: log_event(level, 'system', msg))
+_ra_lock = threading.Lock()
+_ra_job = {'id': 0, 'kind': None, 'running': False, 'steps': [], 'ok': None, 'error': None, 'result': {}}
+
+
+def _ra_cfg():
+    cfg = config_store.load()
+    ra = cfg['remote_access']
+    if not ra.get('install_id'):
+        ra['install_id'] = secrets.token_hex(4)
+        config_store.update('remote_access', {'install_id': ra['install_id']})
+    return ra
+
+
+def _ra_save(**values):
+    return config_store.update('remote_access', values)['remote_access']
+
+
+def _ra_default_service():
+    return f"http://localhost:{int(config_store.load().get('web_port') or 8080)}"
+
+
+def _ra_mask(secret):
+    s = (secret or '').strip()
+    return ('saved, ends in …' + s[-4:]) if len(s) > 8 else ('saved' if s else '')
+
+
+def _ra_url(ra):
+    h = (ra.get('hostname') or '').strip()
+    return ('https://' + h) if h and ra.get('tunnel_token') else ''
+
+
+class _RAJob:
+    """Progress of one connect / remove run, shown in the page's popup."""
+    def __init__(self, kind, names):
+        with _ra_lock:
+            _ra_job.update(id=_ra_job['id'] + 1, kind=kind, running=True, ok=None, error=None, result={},
+                           steps=[{'name': n, 'status': 'pending', 'detail': ''} for n in names])
+        self.i = -1
+
+    def next(self, detail=''):
+        with _ra_lock:
+            steps = _ra_job['steps']
+            if 0 <= self.i < len(steps) and steps[self.i]['status'] == 'running':
+                steps[self.i]['status'] = 'ok'
+            self.i += 1
+            if self.i < len(steps):
+                steps[self.i].update(status='running', detail=detail)
+
+    def detail(self, text, status=None):
+        with _ra_lock:
+            st = _ra_job['steps'][self.i]
+            st['detail'] = text
+            if status:
+                st['status'] = status
+
+    def finish(self, ok, error=None, **result):
+        with _ra_lock:
+            for st in _ra_job['steps']:
+                if st['status'] == 'running':
+                    st['status'] = 'ok' if ok else 'error'
+                    if not ok and error:
+                        st['detail'] = error
+                elif st['status'] == 'pending' and not ok:
+                    st['status'] = 'skipped'
+            _ra_job.update(running=False, ok=ok, error=error, result=result)
+
+
+def _ra_start_tunnel(job, token):
+    job.next()
+    ver = cloudflare_tunnel.cloudflared_version()
+    if not ver:
+        raise cloudflare_tunnel.CloudflareError('cloudflared is not in this container. Rebuild the image '
+                                                '(docker compose build rc) and start it again.')
+    job.detail(f'cloudflared {ver}')
+    job.next()
+    tunnel.start(token)
+    job.detail('Running inside Flxin RC; it starts again with the container')
+
+
+def _ra_run_connect(form, username):
+    api_mode = form['mode'] == 'api'
+    names = (['Check API token and domain', 'Create or reuse the tunnel', 'Point the tunnel at Flxin RC',
+              'Create the DNS record', 'Set up the login (Cloudflare Access)', 'Check cloudflared',
+              'Start the tunnel', 'Wait for the tunnel to connect'] if api_mode else
+             ['Check the tunnel token', 'Check cloudflared', 'Start the tunnel', 'Wait for the tunnel to connect'])
+    job = _RAJob('connect', names)
+    try:
+        if api_mode:
+            _ra_connect_api(job, form)
+        else:
+            _ra_connect_token(job, form)
+        ra = _ra_save(enabled=True, connected_at=datetime.now().strftime('%Y-%m-%d %H:%M:%S'), last_error='')
+        job.finish(True, url=_ra_url(ra))
+        log_event('info', 'system', f"Remote access connected: {_ra_url(ra)} ({ra['mode']} mode)", username=username)
+    except Exception as e:
+        msg = str(e) or e.__class__.__name__
+        _ra_save(last_error=msg[:1000])
+        log_event('error', 'system', f'Remote access connect failed: {msg}', username=username)
+        job.finish(False, msg)
+
+
+def _ra_connect_api(job, form):
+    cm = cloudflare_tunnel
+    api = cm.CloudflareAPI(form['api_token'])
+    hostname = f"{form['subdomain']}.{form['domain']}"
+    ra = _ra_cfg()
+
+    job.next()
+    zone = api.find_zone(form['domain'])
+    account_id = (zone.get('account') or {}).get('id')
+    if not account_id:
+        raise cm.CloudflareError('Could not read the account of this domain from Cloudflare')
+    old_hostname, old_zone = ra.get('hostname'), ra.get('zone_id')
+    ra = _ra_save(mode='api', api_token=form['api_token'], account_id=account_id, zone_id=zone['id'],
+                  domain=form['domain'], subdomain=form['subdomain'], local_service=form['local_service'])
+    job.detail(f"Domain {zone['name']} found ({zone.get('status', '')})")
+
+    job.next()
+    name = f"flxin-rc-{ra['install_id']}"
+    t = None
+    if ra.get('tunnel_id') and ra.get('account_id') == account_id:
+        try:
+            t = api.get_tunnel(account_id, ra['tunnel_id'])
+            if t.get('deleted_at'):
+                t = None
+        except cm.CloudflareError:
+            t = None
+    t = t or api.find_tunnel(account_id, name)
+    if t:
+        job.detail(f"Reusing tunnel {t['name']}")
+    else:
+        t = api.create_tunnel(account_id, name)
+        job.detail(f"Created tunnel {t['name']}")
+    ra = _ra_save(tunnel_id=t['id'], tunnel_name=t['name'], tunnel_token=api.tunnel_token(account_id, t['id']))
+
+    job.next()
+    api.put_tunnel_config(account_id, ra['tunnel_id'], hostname, ra['local_service'])
+    job.detail(f"{hostname} → {ra['local_service']}")
+
+    job.next()
+    target = f"{ra['tunnel_id']}.cfargotunnel.com"
+    if old_hostname and old_hostname != hostname and old_zone:
+        try:
+            old = api.find_dns(old_zone, old_hostname)
+            if old and old.get('content') == target:
+                api.delete_dns(old_zone, old['id'])
+        except cm.CloudflareError:
+            pass
+    rec = api.find_dns(zone['id'], hostname)
+    if rec and rec.get('content') != target and not form['replace_dns']:
+        raise cm.CloudflareError(f"{hostname} already exists in DNS ({rec.get('type')} → {rec.get('content')}). "
+                                 'It may belong to a logger or another website. Choose another subdomain, or tick '
+                                 '"Replace an existing DNS record".')
+    rec = api.upsert_cname(zone['id'], hostname, target, rec['id'] if rec else None, comment='Flxin RC')
+    ra = _ra_save(dns_record_id=rec['id'], hostname=hostname)
+    job.detail(f'{hostname} CNAME {target} (proxied, HTTPS)')
+
+    job.next()
+    if form['access_enabled']:
+        label = f"Flxin RC {form['subdomain']}"
+        app_id = ra.get('access_app_id')
+        if not app_id:
+            found = api.find_access_app(account_id, hostname)
+            app_id = found['id'] if found else ''
+        pol = api.upsert_access_policy(account_id, label + ' - allowed', form['access_rules'], ra.get('access_policy_id'))
+        app_ = api.upsert_access_app(account_id, label, hostname, pol['id'], app_id or None)
+        ra = _ra_save(access_enabled=True, access_emails=form['access_emails'],
+                      access_policy_id=pol['id'], access_app_id=app_['id'])
+        job.detail(f"Login required; {len(form['access_rules'])} allowed email rule(s)")
+    else:
+        _ra_remove_access(api, ra)
+        ra = _ra_save(access_enabled=False)
+        job.detail('Skipped: anyone with the address reaches the Flxin RC login page', 'skipped')
+
+    _ra_start_tunnel(job, ra['tunnel_token'])
+
+    job.next()
+    if not tunnel.wait_connected(60):
+        raise cm.CloudflareError('The tunnel did not connect within 60 seconds. Open "Tunnel log" on the page to see why.')
+    st = api.get_tunnel(account_id, ra['tunnel_id'])
+    job.detail(f"Tunnel {st.get('status', 'connected')}, {len(st.get('connections') or []) or tunnel.connections} connection(s)")
+
+
+def _ra_remove_access(api, ra):
+    for key, fn in (('access_app_id', api.delete_access_app), ('access_policy_id', api.delete_access_policy)):
+        if ra.get(key):
+            try:
+                fn(ra['account_id'], ra[key])
+            except cloudflare_tunnel.CloudflareError:
+                pass
+            _ra_save(**{key: ''})
+
+
+def _ra_connect_token(job, form):
+    job.next()
+    info = form['token_info']
+    _ra_save(mode='token', tunnel_token=form['tunnel_token'], tunnel_id=info['t'], account_id=info['a'],
+             tunnel_name='', hostname=form['public_url'], local_service=form['local_service'])
+    job.detail(f"Tunnel {info['t']}")
+    _ra_start_tunnel(job, form['tunnel_token'])
+    job.next()
+    if not tunnel.wait_connected(60):
+        raise cloudflare_tunnel.CloudflareError('The tunnel did not connect within 60 seconds. Check the token and '
+                                                'open "Tunnel log" on the page.')
+    job.detail(f'{tunnel.connections} connection(s) to Cloudflare')
+
+
+def _ra_run_remove(username):
+    job = _RAJob('remove', ['Stop the tunnel', 'Remove the login (Cloudflare Access)', 'Remove the DNS record',
+                            'Delete the tunnel'])
+    ra = _ra_cfg()
+    try:
+        job.next()
+        tunnel.stop()
+        job.detail('Stopped')
+        if ra['mode'] == 'api' and ra.get('api_token') and ra.get('account_id'):
+            api = cloudflare_tunnel.CloudflareAPI(ra['api_token'])
+            job.next()
+            _ra_remove_access(api, ra)
+            job.next()
+            rec = api.find_dns(ra['zone_id'], ra['hostname']) if ra.get('zone_id') and ra.get('hostname') else None
+            if rec and rec.get('content') == f"{ra['tunnel_id']}.cfargotunnel.com":
+                api.delete_dns(ra['zone_id'], rec['id'])
+                job.detail(f"{ra['hostname']} removed")
+            else:
+                job.detail('No record of ours to remove', 'skipped')
+            job.next()
+            if ra.get('tunnel_id'):
+                time.sleep(3)
+                try:
+                    api.delete_tunnel(ra['account_id'], ra['tunnel_id'])
+                    job.detail(f"Tunnel {ra.get('tunnel_name') or ra['tunnel_id']} deleted")
+                except cloudflare_tunnel.CloudflareError as e:
+                    if 'not found' not in str(e).lower():
+                        raise
+                    job.detail('Tunnel was already deleted', 'skipped')
+        else:
+            job.next(); job.detail('Not used in tunnel token mode', 'skipped')
+            job.next(); job.detail('Managed in the Cloudflare dashboard', 'skipped')
+            job.next(); job.detail('Delete the tunnel in Cloudflare: Networking → Tunnels', 'skipped')
+        _ra_save(enabled=False, tunnel_id='', tunnel_token='', tunnel_name='', dns_record_id='',
+                 connected_at='', last_error='')
+        job.finish(True)
+        log_event('info', 'system', f"Remote access removed ({ra.get('hostname') or ''})", username=username)
+    except Exception as e:
+        log_event('error', 'system', f'Remote access remove failed: {e}', username=username)
+        job.finish(False, str(e))
+
+
+@app.route('/settings/remote-access')
+@login_required
+@role_required('admin')
+def remote_access():
+    ra = _ra_cfg()
+    return render_template('remote_access.html', ra=ra, public_url=_ra_url(ra),
+                           api_token_mask=_ra_mask(ra.get('api_token')),
+                           tunnel_token_mask=_ra_mask(ra.get('tunnel_token') if ra.get('mode') == 'token' else ''),
+                           tunnel_name=f"flxin-rc-{ra['install_id']}",
+                           default_service=_ra_default_service(),
+                           rc_opc_port=config_store.load()['opc'].get('port', 4840))
+
+
+@app.route('/api/remote-access/connect', methods=['POST'])
+@login_required
+@role_required('admin')
+def remote_access_connect():
+    if _ra_job['running']:
+        return jsonify({'success': False, 'error': 'A remote access job is already running'}), 409
+    p = request.get_json(silent=True) or {}
+    cm = cloudflare_tunnel
+    ra = _ra_cfg()
+    form = {'mode': 'token' if p.get('mode') == 'token' else 'api'}
+    try:
+        form['local_service'] = cm.clean_local_service(p.get('local_service') or _ra_default_service())
+        if form['mode'] == 'api':
+            form['api_token'] = (p.get('api_token') or '').strip() or ra.get('api_token') or ''
+            if not form['api_token']:
+                raise ValueError('Enter the Cloudflare API token')
+            form['domain'] = cm.clean_domain(p.get('domain'))
+            form['subdomain'] = cm.clean_subdomain(p.get('subdomain'))
+            form['replace_dns'] = bool(p.get('replace_dns'))
+            form['access_enabled'] = bool(p.get('access_enabled'))
+            form['access_emails'] = (p.get('access_emails') or '').strip()
+            if form['access_enabled']:
+                form['access_rules'] = cm.parse_access_rules(form['access_emails'])
+        else:
+            raw = (p.get('tunnel_token') or '').strip()
+            if not raw and ra.get('mode') == 'token':
+                raw = ra.get('tunnel_token') or ''
+            form['tunnel_token'], form['token_info'] = cm.decode_tunnel_token(raw)
+            form['public_url'] = re.sub(r'^https?://', '', (p.get('public_url') or '').strip()).strip('/')
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    threading.Thread(target=_ra_run_connect, args=(form, current_user.username), daemon=True).start()
+    time.sleep(0.05)
+    return jsonify({'success': True, 'job': _ra_job['id']})
+
+
+@app.route('/api/remote-access/remove', methods=['POST'])
+@login_required
+@role_required('admin')
+def remote_access_remove():
+    if _ra_job['running']:
+        return jsonify({'success': False, 'error': 'A remote access job is already running'}), 409
+    threading.Thread(target=_ra_run_remove, args=(current_user.username,), daemon=True).start()
+    time.sleep(0.05)
+    return jsonify({'success': True, 'job': _ra_job['id']})
+
+
+@app.route('/api/remote-access/job')
+@login_required
+@role_required('admin')
+def remote_access_job():
+    with _ra_lock:
+        return jsonify(json.loads(json.dumps(_ra_job)))
+
+
+@app.route('/api/remote-access/status')
+@login_required
+@role_required('admin')
+def remote_access_status():
+    ra = _ra_cfg()
+    out = {'mode': ra['mode'], 'url': _ra_url(ra), 'configured': bool(ra.get('tunnel_token')),
+           'enabled': bool(ra.get('enabled')), 'process': tunnel.status(),
+           'cloudflared': cloudflare_tunnel.cloudflared_version(),
+           'tunnel_name': ra.get('tunnel_name') or ra.get('tunnel_id') or '',
+           'access_enabled': bool(ra.get('access_enabled') and ra.get('access_app_id')),
+           'connected_at': ra.get('connected_at') or '', 'last_error': ra.get('last_error') or '',
+           'tunnel_status': None, 'connections': []}
+    if ra['mode'] == 'api' and ra.get('api_token') and ra.get('account_id') and ra.get('tunnel_id'):
+        try:
+            t = cloudflare_tunnel.CloudflareAPI(ra['api_token'], timeout=8).get_tunnel(ra['account_id'], ra['tunnel_id'])
+            out['tunnel_status'] = t.get('status')
+            out['connections'] = [{'colo': c.get('colo_name')} for c in (t.get('connections') or [])]
+        except Exception as e:
+            out['tunnel_status'] = 'unknown'
+            out['cloud_error'] = str(e)
+    return jsonify(out)
+
+
+@app.route('/api/remote-access/service', methods=['POST'])
+@login_required
+@role_required('admin')
+def remote_access_service():
+    action = (request.get_json(silent=True) or {}).get('action')
+    ra = _ra_cfg()
+    try:
+        if action == 'stop':
+            tunnel.stop()
+            _ra_save(enabled=False)
+        elif action in ('start', 'restart'):
+            if not ra.get('tunnel_token'):
+                raise cloudflare_tunnel.CloudflareError('Remote access is not set up. Click Connect first.')
+            tunnel.start(ra['tunnel_token'])
+            _ra_save(enabled=True)
+        else:
+            return jsonify({'success': False, 'error': 'Unknown action'}), 400
+        log_event('info', 'system', f'Remote access tunnel {action}', username=current_user.username)
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    return jsonify({'success': True, 'process': tunnel.status()})
+
+
+@app.route('/api/remote-access/log')
+@login_required
+@role_required('admin')
+def remote_access_log():
+    return jsonify({'log': tunnel.log(150)})
+
+
 @app.route('/settings/opc', methods=['GET', 'POST'])
 @login_required
 @role_required('admin')
@@ -566,6 +941,13 @@ def start_services():
     monitor.tick()                 # first snapshot before the OPC server builds its nodes
     monitor.start()
     opc.start(cfg['opc'])
+    ra = cfg.get('remote_access') or {}
+    if ra.get('enabled') and ra.get('tunnel_token'):
+        try:
+            tunnel.start(ra['tunnel_token'])
+            log_event('info', 'system', f"Remote access tunnel starting ({ra.get('hostname') or ra.get('tunnel_id')})")
+        except Exception as e:
+            log_event('error', 'system', f'Remote access tunnel could not start: {e}')
 
 
 if __name__ == '__main__':

@@ -9,6 +9,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
     && apt-get clean
 
+# cloudflared for Remote Access (Cloudflare Tunnel); Flxin RC runs it itself, see cloudflare_tunnel.py
+ARG TARGETARCH
+ADD --chmod=755 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH:-amd64} /usr/local/bin/cloudflared
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

@@ -79,7 +79,24 @@ Settings, the user database and the event log are stored in `instance/` (not in 
 5. **OPC UA**: under *Settings > OPC UA Server* set a username and password (anonymous clients are
    read-only), then connect your client.
 
-## Cloudflare
+## Remote Access (web GUI through Cloudflare)
+
+**Settings → Remote Access** (admins) publishes the web GUI at your own address, e.g.
+`https://rc.yourdomain.com`, through a Cloudflare Tunnel. No port forwarding or fixed IP is needed.
+
+- **API token mode**: paste a Cloudflare API token (a Zone policy with DNS: Edit and Zone: Read, and an
+  Account policy with Cloudflare Tunnel: Edit and Access: Apps and Policies: Edit), the subdomain and the
+  domain, then Connect. Flxin RC creates the tunnel, its route to `http://localhost:8080`, the DNS
+  record and, optionally, a Cloudflare Access email login.
+- **Tunnel token mode**: create the tunnel in the dashboard (Networking → Tunnels) and paste its token.
+- `cloudflared` is included in the Docker image. Flxin RC runs it itself, restarts it if it stops and
+  starts it again with the container. Settings are kept in `rc_config.json` on the `/data` volume.
+- Only the web GUI goes through this route; OPC UA clients still connect to the PC directly.
+
+The same feature exists on each Flxin DL101 logger (Remote Access page), so loggers and Flxin RC can
+share one domain: e.g. `rc.flxin.com` and `dl101-01.flxin.com`.
+
+## Cloudflare (database for the loggers)
 
 A Cloudflare Tunnel does not expose a raw TCP port to the internet by itself:
 
