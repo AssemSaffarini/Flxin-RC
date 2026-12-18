@@ -21,6 +21,8 @@ import cloudflare_tunnel
 import config_store
 from local_models import EventLog, User, db
 from monitor import Monitor, WriteRejected
+from modbus_server import RCModbusServer
+import net_config
 from opc_server import RCOpcServer
 from remote_db import RemoteDB, TablesNotReady
 
@@ -84,6 +86,8 @@ def log_event(level, category, message, gateway_id=None, username=None):
 remote = RemoteDB()
 monitor = Monitor(remote, log_event)
 opc = RCOpcServer(monitor, log_event)
+modbus = RCModbusServer(monitor, log_event)
+net_changer = net_config.NetworkChanger(log_event)
 
 
 @login_manager.user_loader
@@ -108,7 +112,7 @@ def role_required(*roles):
 @app.context_processor
 def inject_globals():
     return {'APP_NAME': APP_NAME, 'APP_FULL_NAME': APP_FULL_NAME, 'APP_VERSION': APP_VERSION,
-            'rc_state': monitor.state, 'opc_status': opc.status}
+            'rc_state': monitor.state, 'opc_status': opc.status, 'modbus_status': modbus.status}
 
 
 @app.errorhandler(CSRFError)
@@ -293,7 +297,7 @@ def delete_logger(gateway_id):
 @login_required
 def api_state():
     st = monitor.state
-    return jsonify({'db': st['db'], 'refreshed_at': st['refreshed_at'], 'opc': opc.status,
+    return jsonify({'db': st['db'], 'refreshed_at': st['refreshed_at'], 'opc': opc.status, 'modbus': modbus.status,
                     'loggers': sorted(st['loggers'].values(), key=lambda l: (not l['online'], l['name'].lower()))})
 
 
@@ -381,6 +385,9 @@ def database_settings():
                   'password': f.get('password') if f.get('password') else cfg['db'].get('password', '')}
         if f.get('clear_password') == 'on':
             new_db['password'] = ''
+        new_db['mode'] = 'builtin' if f.get('db_mode') == 'builtin' and config_store.builtin_available(cfg) else 'custom'
+        if new_db['mode'] == 'builtin':   # keep the custom fields as they were
+            new_db = {'mode': 'builtin'}
         cfg['db'].update(new_db)
         cfg['monitor_interval_seconds'] = interval
         cfg['offline_after_seconds'] = offline_after
@@ -391,7 +398,46 @@ def database_settings():
         flash('Database settings saved', 'success')
         monitor.refresh_now()
         return redirect(url_for('database_settings'))
-    return render_template('database.html', cfg=cfg, masked=config_store.masked_url(cfg['db']))
+    b = cfg['db']['builtin']
+    return render_template('database.html', cfg=cfg, masked=config_store.masked_url(cfg['db']),
+                           builtin_available=config_store.builtin_available(cfg),
+                           builtin_default_pw=b.get('password') == config_store.DEFAULT_BUILTIN_PASSWORD,
+                           pc_host=request.host.rsplit(':', 1)[0].strip('[]'),
+                           db_hostname=cfg['remote_access'].get('db_hostname') if cfg['remote_access'].get('db_enabled') else '')
+
+
+@app.route('/settings/database/builtin-password', methods=['POST'])
+@login_required
+@role_required('admin')
+def database_builtin_password():
+    """Change the password of the built-in database user (ALTER ROLE) and store it."""
+    cfg = config_store.load()
+    b = cfg['db']['builtin']
+    new = request.form.get('new_password') or ''
+    if not config_store.builtin_available(cfg):
+        flash('There is no built-in database in this installation', 'danger')
+    elif len(new) < 8 or new != (request.form.get('confirm_password') or ''):
+        flash('The new password must be at least 8 characters and both entries must match', 'danger')
+    elif new == config_store.DEFAULT_BUILTIN_PASSWORD:
+        flash('Choose a password other than the default', 'danger')
+    else:
+        try:
+            import psycopg
+            from psycopg import sql
+            with psycopg.connect(host=b['host'], port=int(b.get('port') or 5432), dbname=b['database'],
+                                 user=b['username'], password=b.get('password') or '', connect_timeout=8) as conn:
+                conn.execute(sql.SQL('ALTER ROLE {} WITH PASSWORD {}').format(sql.Identifier(b['username']),
+                                                                               sql.Literal(new)))
+            b['password'] = new
+            config_store.save(cfg)
+            log_event('info', 'database', f"Built-in database password changed (user {b['username']})",
+                      username=current_user.username)
+            flash('Password changed. Update the password in the SQL Integration page of every logger that uses '
+                  'this database.', 'success')
+            monitor.refresh_now()
+        except Exception as e:
+            flash(f'Could not change the password: {str(e).strip().splitlines()[0] if str(e).strip() else e}', 'danger')
+    return redirect(url_for('database_settings'))
 
 
 @app.route('/settings/database/test', methods=['POST'])
@@ -406,6 +452,8 @@ def database_test():
             db_cfg[k] = data[k]
     if data.get('password'):
         db_cfg['password'] = data['password']
+    if data.get('db_mode') in ('builtin', 'custom'):
+        db_cfg['mode'] = data['db_mode']
     try:
         info = RemoteDB.test(config_store.database_url(db_cfg))
         return jsonify({'success': True, 'message': f'Connected: {info}'})
@@ -568,7 +616,8 @@ def _ra_start_tunnel(job, token):
 def _ra_run_connect(form, username):
     api_mode = form['mode'] == 'api'
     names = (['Check API token and domain', 'Create or reuse the tunnel', 'Point the tunnel at Flxin RC',
-              'Create the DNS record', 'Set up the login (Cloudflare Access)', 'Check cloudflared',
+              'Create the DNS record', 'Publish the database for loggers', 'Set up the login (Cloudflare Access)',
+              'Check cloudflared',
               'Start the tunnel', 'Wait for the tunnel to connect'] if api_mode else
              ['Check the tunnel token', 'Check cloudflared', 'Start the tunnel', 'Wait for the tunnel to connect'])
     job = _RAJob('connect', names)
@@ -622,8 +671,12 @@ def _ra_connect_api(job, form):
     ra = _ra_save(tunnel_id=t['id'], tunnel_name=t['name'], tunnel_token=api.tunnel_token(account_id, t['id']))
 
     job.next()
-    api.put_tunnel_config(account_id, ra['tunnel_id'], hostname, ra['local_service'])
-    job.detail(f"{hostname} → {ra['local_service']}")
+    db_host = f"{form['db_subdomain']}.{form['domain']}" if form['db_enabled'] else ''
+    routes = [(hostname, ra['local_service'])]
+    if db_host:
+        routes.append((db_host, form['db_service']))
+    api.put_tunnel_config(account_id, ra['tunnel_id'], routes)
+    job.detail('; '.join(f'{h} → {svc}' for h, svc in routes))
 
     job.next()
     target = f"{ra['tunnel_id']}.cfargotunnel.com"
@@ -642,6 +695,27 @@ def _ra_connect_api(job, form):
     rec = api.upsert_cname(zone['id'], hostname, target, rec['id'] if rec else None, comment='Flxin RC')
     ra = _ra_save(dns_record_id=rec['id'], hostname=hostname)
     job.detail(f'{hostname} CNAME {target} (proxied, HTTPS)')
+
+    job.next()
+    old_db = ra.get('db_hostname') if ra.get('db_enabled') else ''
+    if old_db and old_db != db_host and ra.get('zone_id'):
+        try:   # published before under another name (or turned off): remove our old record
+            old = api.find_dns(ra['zone_id'], old_db)
+            if old and old.get('content') == target:
+                api.delete_dns(ra['zone_id'], old['id'])
+        except cm.CloudflareError:
+            pass
+    if db_host:
+        rec = api.find_dns(zone['id'], db_host)
+        if rec and rec.get('content') != target and not form['replace_dns']:
+            raise cm.CloudflareError(f"{db_host} already exists in DNS ({rec.get('type')} → {rec.get('content')}). "
+                                     'Choose another database subdomain, or tick "Replace an existing DNS record".')
+        rec = api.upsert_cname(zone['id'], db_host, target, rec['id'] if rec else None, comment='Flxin RC database')
+        ra = _ra_save(db_enabled=True, db_subdomain=form['db_subdomain'], db_hostname=db_host, db_dns_record_id=rec['id'])
+        job.detail(f"{db_host} → {form['db_service']}. Loggers connect with cloudflared (Connect through Cloudflare Tunnel).")
+    else:
+        ra = _ra_save(db_enabled=False, db_hostname='', db_dns_record_id='')
+        job.detail('Not published', 'skipped')
 
     job.next()
     if form['access_enabled']:
@@ -706,10 +780,14 @@ def _ra_run_remove(username):
             job.next()
             _ra_remove_access(api, ra)
             job.next()
-            rec = api.find_dns(ra['zone_id'], ra['hostname']) if ra.get('zone_id') and ra.get('hostname') else None
-            if rec and rec.get('content') == f"{ra['tunnel_id']}.cfargotunnel.com":
-                api.delete_dns(ra['zone_id'], rec['id'])
-                job.detail(f"{ra['hostname']} removed")
+            removed = []
+            for h in (ra.get('hostname'), ra.get('db_hostname')):
+                r_ = api.find_dns(ra['zone_id'], h) if ra.get('zone_id') and h else None
+                if r_ and r_.get('content') == f"{ra['tunnel_id']}.cfargotunnel.com":
+                    api.delete_dns(ra['zone_id'], r_['id'])
+                    removed.append(h)
+            if removed:
+                job.detail(', '.join(removed) + ' removed')
             else:
                 job.detail('No record of ours to remove', 'skipped')
             job.next()
@@ -727,7 +805,7 @@ def _ra_run_remove(username):
             job.next(); job.detail('Managed in the Cloudflare dashboard', 'skipped')
             job.next(); job.detail('Delete the tunnel in Cloudflare: Networking → Tunnels', 'skipped')
         _ra_save(enabled=False, tunnel_id='', tunnel_token='', tunnel_name='', dns_record_id='',
-                 connected_at='', last_error='')
+                 db_enabled=False, db_hostname='', db_dns_record_id='', connected_at='', last_error='')
         job.finish(True)
         log_event('info', 'system', f"Remote access removed ({ra.get('hostname') or ''})", username=username)
     except Exception as e:
@@ -745,7 +823,9 @@ def remote_access():
                            tunnel_token_mask=_ra_mask(ra.get('tunnel_token') if ra.get('mode') == 'token' else ''),
                            tunnel_name=f"flxin-rc-{ra['install_id']}",
                            default_service=_ra_default_service(),
-                           rc_opc_port=config_store.load()['opc'].get('port', 4840))
+                           rc_opc_port=config_store.load()['opc'].get('port', 4840),
+                           builtin_available=config_store.builtin_available(),
+                           builtin_default_pw=config_store.load()['db']['builtin'].get('password') == config_store.DEFAULT_BUILTIN_PASSWORD)
 
 
 @app.route('/api/remote-access/connect', methods=['POST'])
@@ -771,6 +851,18 @@ def remote_access_connect():
             form['access_emails'] = (p.get('access_emails') or '').strip()
             if form['access_enabled']:
                 form['access_rules'] = cm.parse_access_rules(form['access_emails'])
+            form['db_enabled'] = bool(p.get('db_enabled'))
+            if form['db_enabled']:
+                b = config_store.load()['db']['builtin']
+                if not config_store.builtin_available():
+                    raise ValueError('There is no built-in database in this installation to publish')
+                if (b.get('password') or '') == config_store.DEFAULT_BUILTIN_PASSWORD:
+                    raise ValueError('The built-in database still has the default password flxinrc. Change it on the '
+                                     'Database page before publishing the database to the internet.')
+                form['db_subdomain'] = cm.clean_subdomain(p.get('db_subdomain') or 'db')
+                if form['db_subdomain'] == form['subdomain']:
+                    raise ValueError('The database needs a different subdomain from the web page')
+                form['db_service'] = f"tcp://{b['host']}:{int(b.get('port') or 5432)}"
         else:
             raw = (p.get('tunnel_token') or '').strip()
             if not raw and ra.get('mode') == 'token':
@@ -813,6 +905,7 @@ def remote_access_status():
            'cloudflared': cloudflare_tunnel.cloudflared_version(),
            'tunnel_name': ra.get('tunnel_name') or ra.get('tunnel_id') or '',
            'access_enabled': bool(ra.get('access_enabled') and ra.get('access_app_id')),
+           'db_hostname': ra.get('db_hostname') if ra.get('db_enabled') and ra.get('tunnel_token') else '',
            'connected_at': ra.get('connected_at') or '', 'last_error': ra.get('last_error') or '',
            'tunnel_status': None, 'connections': []}
     if ra['mode'] == 'api' and ra.get('api_token') and ra.get('account_id') and ra.get('tunnel_id'):
@@ -920,6 +1013,168 @@ def opc_points_csv():
                               headers={'Content-Disposition': 'attachment; filename=flxin_rc_opc_points.csv'})
 
 
+# ---------------------------------------------------------------- Modbus TCP server
+@app.route('/settings/modbus', methods=['GET', 'POST'])
+@login_required
+@role_required('admin')
+def modbus_settings():
+    cfg = config_store.load()
+    if request.method == 'POST':
+        f = request.form
+        try:
+            port = int(f.get('port') or 502)
+        except ValueError:
+            port = 0
+        if not (1 <= port <= 65535):
+            flash('Modbus port must be 1-65535', 'danger')
+            return redirect(url_for('modbus_settings'))
+        cfg['modbus'].update({'enabled': f.get('enabled') == 'on', 'host': (f.get('host') or '0.0.0.0').strip(),
+                              'port': port, 'word_order': 'CDAB' if f.get('word_order') == 'CDAB' else 'ABCD',
+                              'allow_writes': f.get('allow_writes') == 'on'})
+        config_store.save(cfg)
+        log_event('info', 'modbus', f"Modbus settings changed (enabled={cfg['modbus']['enabled']}, port={port}, "
+                                    f"word order={cfg['modbus']['word_order']}, writes={cfg['modbus']['allow_writes']})",
+                  username=current_user.username)
+        threading.Thread(target=modbus.start, args=(cfg['modbus'],), daemon=True).start()
+        flash('Modbus settings saved; the server is restarting', 'success')
+        return redirect(url_for('modbus_settings'))
+    return render_template('modbus.html', cfg=cfg)
+
+
+@app.route('/api/modbus/points')
+@login_required
+@role_required('admin')
+def api_modbus_points():
+    rows = modbus.address_rows(monitor.state['points'])
+    return jsonify({'points': rows, 'running': modbus.status['running'], 'endpoint': modbus.status['endpoint'],
+                    'status': modbus.status, 'refreshed_at': monitor.state['refreshed_at']})
+
+
+@app.route('/settings/modbus/release', methods=['POST'])
+@login_required
+@role_required('admin')
+def modbus_release():
+    n = modbus.release_unused()
+    log_event('info', 'modbus', f'Modbus: released {n} address(es) of deleted points', username=current_user.username)
+    flash(f'Released {n} address(es) of points that no longer exist' if n else 'No unused addresses', 'success')
+    return redirect(url_for('modbus_settings'))
+
+
+@app.route('/settings/modbus/points.csv')
+@login_required
+@role_required('admin')
+def modbus_points_csv():
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    wo = config_store.load()['modbus'].get('word_order', 'ABCD')
+    w.writerow(['Logger', 'Gateway ID', 'Device', 'Point', 'Point ID', 'Data type', 'Access',
+                'Holding register (0-based)', 'Holding register (4xxxx)', 'Input register (3xxxx)', 'Format',
+                'Coil (0-based)', 'Coil (0xxxx)', 'Discrete input (1xxxx)'])
+    for r in modbus.address_rows(monitor.state['points']):
+        if not r['in_use']:
+            continue
+        w.writerow([r['logger_name'], r['gateway_id'], r['device_name'], r['point_name'], r['point_id'], r['data_type'],
+                    'Read/Write' if r['writable'] else 'Read', r['hr'], r['hr_1'], r['ir_1'], f'float32 {wo}',
+                    '' if r['coil'] is None else r['coil'], r['coil_1'] or '', r['di_1'] or ''])
+    return app.response_class('\ufeff' + buf.getvalue(), mimetype='text/csv',
+                              headers={'Content-Disposition': 'attachment; filename=flxin_rc_modbus_points.csv'})
+
+
+# ---------------------------------------------------------------- Network (adapters of the Linux PC)
+def _find_iface(name):
+    for i in net_config.list_interfaces():
+        if i['name'] == name:
+            return i
+    return None
+
+
+@app.route('/settings/network')
+@login_required
+@role_required('admin')
+def network_settings():
+    ok, why = net_config.supported()
+    return render_template('network.html', net_supported=ok, net_reason=why,
+                           backend=net_config.backend() if ok else None,
+                           hostname=net_config.hostname(), confirm_seconds=net_changer.confirm_seconds)
+
+
+@app.route('/api/network/interfaces')
+@login_required
+@role_required('admin')
+def api_network_interfaces():
+    ok, why = net_config.supported()
+    if not ok:
+        return jsonify({'supported': False, 'reason': why, 'interfaces': [], 'pending': None})
+    try:
+        ifaces = net_config.list_interfaces()
+    except net_config.NetError as e:
+        return jsonify({'supported': True, 'error': str(e), 'interfaces': [], 'pending': net_changer.status()})
+    browser_host = request.host.rsplit(':', 1)[0].strip('[]')
+    for i in ifaces:
+        i['current'] = net_config.current_settings(i)
+        i['netmask'] = net_config.mask_from(i['current']['prefix'] or 24)
+        i['browser_here'] = any(a['address'] == browser_host for a in i['addresses'])
+    return jsonify({'supported': True, 'backend': net_config.backend(), 'interfaces': ifaces,
+                    'pending': net_changer.status()})
+
+
+@app.route('/api/network/apply', methods=['POST'])
+@login_required
+@role_required('admin')
+def api_network_apply():
+    ok, why = net_config.supported()
+    if not ok:
+        return jsonify({'success': False, 'error': why}), 400
+    data = request.get_json(silent=True) or {}
+    try:
+        iface = _find_iface(str(data.get('name') or ''))
+        if iface is None:
+            return jsonify({'success': False, 'error': 'Adapter not found'}), 404
+        if not iface['configurable']:
+            return jsonify({'success': False, 'error': iface['why_not']}), 400
+        new = net_config.validate(data)
+        # the same address on two adapters breaks routing
+        if new['mode'] == 'static':
+            for other in net_config.list_interfaces():
+                if other['name'] != iface['name'] and any(a['address'] == new['address'] for a in other['addresses']):
+                    return jsonify({'success': False, 'error': f"{new['address']} is already used by {other['name']}"}), 400
+        net_changer.change(iface, new, username=current_user.username)
+    except net_config.NetError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    port = request.host.rsplit(':', 1)[1] if ':' in request.host.split(']')[-1] else ''
+    browser_host = request.host.rsplit(':', 1)[0].strip('[]') if port else request.host
+    here = any(a['address'] == browser_host for a in iface['addresses'])
+    new_url = None
+    if here and new['mode'] == 'static' and new['address'] != browser_host:
+        new_url = f"http://{new['address']}{':' + port if port else ''}{url_for('network_settings')}"
+    return jsonify({'success': True, 'browser_here': here, 'new_url': new_url,
+                    'message': f"Applying {net_config.describe(new)} to {iface['name']}"})
+
+
+@app.route('/api/network/keep', methods=['POST'])
+@login_required
+@role_required('admin')
+def api_network_keep():
+    try:
+        net_changer.keep(username=current_user.username)
+        return jsonify({'success': True})
+    except net_config.NetError as e:
+        return jsonify({'success': False, 'error': str(e)}), 409
+
+
+@app.route('/api/network/undo', methods=['POST'])
+@login_required
+@role_required('admin')
+def api_network_undo():
+    try:
+        net_changer.undo(username=current_user.username)
+        return jsonify({'success': True})
+    except net_config.NetError as e:
+        return jsonify({'success': False, 'error': str(e)}), 409
+
+
 # ---------------------------------------------------------------- startup
 def init_local_db():
     with app.app_context():
@@ -941,6 +1196,7 @@ def start_services():
     monitor.tick()                 # first snapshot before the OPC server builds its nodes
     monitor.start()
     opc.start(cfg['opc'])
+    modbus.start(cfg['modbus'])
     ra = cfg.get('remote_access') or {}
     if ra.get('enabled') and ra.get('tunnel_token'):
         try:

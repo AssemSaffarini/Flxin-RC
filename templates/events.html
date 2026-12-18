@@ -15,7 +15,7 @@
                 {% for l in ('info', 'warning', 'error') %}<option value="{{ l }}" {% if f.level == l %}selected{% endif %}>{{ l }}</option>{% endfor %}</select></div>
         <div class="col-md-2"><label class="form-label small" for="category">Category</label>
             <select class="form-select form-select-sm" id="category" name="category"><option value="">All</option>
-                {% for c in ('logger', 'write', 'database', 'opc', 'auth', 'system') %}<option value="{{ c }}" {% if f.category == c %}selected{% endif %}>{{ c }}</option>{% endfor %}</select></div>
+                {% for c in ('logger', 'write', 'database', 'opc', 'modbus', 'network', 'auth', 'system') %}<option value="{{ c }}" {% if f.category == c %}selected{% endif %}>{{ c }}</option>{% endfor %}</select></div>
         <div class="col-md-3"><label class="form-label small" for="gateway_id">Logger</label>
             <select class="form-select form-select-sm" id="gateway_id" name="gateway_id"><option value="">All</option>
                 {% for gid, lg in loggers.items() %}<option value="{{ gid }}" {% if f.gateway_id == gid %}selected{% endif %}>{{ lg.name }} ({{ gid }})</option>{% endfor %}</select></div>

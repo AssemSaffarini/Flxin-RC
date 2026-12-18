@@ -77,7 +77,7 @@ function statusCell(l, dbOk) {
 }
 function refresh() {
     fetch('{{ url_for("api_state") }}').then(r => r.json()).then(s => {
-        setNavStatus(s.db, s.opc);
+        setNavStatus(s.db, s.opc, s.modbus);
         const dbOk = s.db.connected && s.db.tables_ready !== false;
         const alert = document.getElementById('db-alert');
         alert.classList.toggle('d-none', dbOk);

@@ -6,7 +6,7 @@ and show its settings page even when the database is unreachable.
 Environment variables (used by Docker) give the starting values; once settings are
 saved from the GUI, the saved file wins:
   RC_INSTANCE_DIR, RC_DB_HOST, RC_DB_PORT, RC_DB_NAME, RC_DB_USER, RC_DB_PASSWORD,
-  RC_DB_SSLMODE, RC_DB_URL, RC_OPC_PORT, RC_OPC_USERNAME, RC_OPC_PASSWORD, RC_WEB_PORT
+  RC_DB_SSLMODE, RC_DB_URL, RC_OPC_PORT, RC_OPC_USERNAME, RC_OPC_PASSWORD, RC_WEB_PORT, RC_MODBUS_PORT
 """
 import copy
 import json
@@ -20,6 +20,11 @@ CONFIG_PATH = os.path.join(INSTANCE_DIR, 'rc_config.json')
 
 DEFAULTS = {
     'db': {
+        # 'builtin' = the PostgreSQL container that runs next to Flxin RC (docker compose),
+        # 'custom'  = any other PostgreSQL (fields below or connection_string)
+        'mode': 'custom',
+        'builtin': {'host': '', 'port': 5432, 'database': 'flxinrc', 'username': 'flxinrc', 'password': 'flxinrc',
+                    'public_port': 5432},
         'host': '127.0.0.1',
         'port': 5432,
         'database': 'flxin_rc',
@@ -44,6 +49,13 @@ DEFAULTS = {
         'password': '',
         'allow_writes': True,
     },
+    'modbus': {
+        'enabled': True,
+        'host': '0.0.0.0',
+        'port': 502,
+        'word_order': 'ABCD',       # ABCD = high word first, CDAB = low word first
+        'allow_writes': True,
+    },
     'web_port': 8080,
     'event_retention': 50000,
     # Remote access through a Cloudflare Tunnel (see cloudflare_tunnel.py)
@@ -55,6 +67,8 @@ DEFAULTS = {
         'local_service': '',        # empty = http://localhost:<web_port>
         'tunnel_id': '', 'tunnel_name': '', 'tunnel_token': '', 'dns_record_id': '',
         'access_enabled': False, 'access_emails': '', 'access_app_id': '', 'access_policy_id': '',
+        # publish the built-in PostgreSQL on its own subdomain (loggers use cloudflared access tcp)
+        'db_enabled': False, 'db_subdomain': 'db', 'db_hostname': '', 'db_dns_record_id': '',
         'install_id': '',           # random id so the tunnel name is unique per RC install
         'connected_at': '', 'last_error': '',
     },
@@ -66,7 +80,14 @@ _ENV = {  # env var -> (section, key, type)
     'RC_DB_SSLMODE': ('db', 'sslmode', str), 'RC_DB_URL': ('db', 'connection_string', str),
     'RC_OPC_PORT': ('opc', 'port', int), 'RC_OPC_USERNAME': ('opc', 'username', str),
     'RC_OPC_PASSWORD': ('opc', 'password', str), 'RC_WEB_PORT': (None, 'web_port', int),
+    'RC_MODBUS_PORT': ('modbus', 'port', int),
 }
+_ENV_BUILTIN = {  # the built-in PostgreSQL container (set by docker-compose.yml)
+    'RC_BUILTIN_DB_HOST': ('host', str), 'RC_BUILTIN_DB_PORT': ('port', int), 'RC_BUILTIN_DB_NAME': ('database', str),
+    'RC_BUILTIN_DB_USER': ('username', str), 'RC_BUILTIN_DB_PASSWORD': ('password', str),
+    'RC_BUILTIN_DB_PUBLIC_PORT': ('public_port', int),
+}
+DEFAULT_BUILTIN_PASSWORD = 'flxinrc'
 
 
 def _defaults():
@@ -79,7 +100,21 @@ def _defaults():
             (out[section] if section else out)[key] = typ(val)
         except ValueError:
             pass
+    for var, (key, typ) in _ENV_BUILTIN.items():
+        val = os.environ.get(var)
+        if val:
+            try:
+                out['db']['builtin'][key] = typ(val)
+            except ValueError:
+                pass
+    # a fresh install inside docker compose starts on the built-in database
+    if out['db']['builtin']['host']:
+        out['db']['mode'] = 'builtin'
     return out
+
+
+def builtin_available(cfg=None):
+    return bool((cfg or load())['db']['builtin'].get('host'))
 
 
 _lock = threading.RLock()
@@ -104,6 +139,9 @@ def load():
                     data = json.load(f)
             except (OSError, ValueError):
                 data = {}
+        # settings saved before the built-in database existed keep using their own database
+        if data.get('db') and 'mode' not in data['db']:
+            data['db']['mode'] = 'custom'
         return _merge(_defaults(), data)
 
 
@@ -137,7 +175,17 @@ def normalize_url(url):
     return url
 
 
+def effective_db(db_cfg):
+    """The connection fields actually used: the built-in database or the custom ones."""
+    if db_cfg.get('mode') == 'builtin' and (db_cfg.get('builtin') or {}).get('host'):
+        b = db_cfg['builtin']
+        return {'host': b['host'], 'port': b.get('port') or 5432, 'database': b['database'], 'username': b['username'],
+                'password': b.get('password') or '', 'sslmode': 'disable', 'connection_string': ''}
+    return db_cfg
+
+
 def database_url(db_cfg):
+    db_cfg = effective_db(db_cfg)
     if (db_cfg.get('connection_string') or '').strip():
         return normalize_url(db_cfg['connection_string'].strip())
     user = quote_plus(db_cfg.get('username') or '')

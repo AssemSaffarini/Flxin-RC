@@ -93,12 +93,12 @@ class CloudflareAPI:
     def tunnel_token(self, account_id, tunnel_id):
         return self.request('GET', f'/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token')
 
-    def put_tunnel_config(self, account_id, tunnel_id, hostname, service):
+    def put_tunnel_config(self, account_id, tunnel_id, routes):
+        """routes: [(hostname, service), ...] e.g. ('rc.example.com', 'http://localhost:8080'),
+        ('db.example.com', 'tcp://postgres:5432'). A 404 catch-all is added at the end."""
+        ingress = [{'hostname': h, 'service': svc, 'originRequest': {}} for h, svc in routes]
         return self.request('PUT', f'/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations', {
-            'config': {'ingress': [
-                {'hostname': hostname, 'service': service, 'originRequest': {}},
-                {'service': 'http_status:404'},
-            ]}})
+            'config': {'ingress': ingress + [{'service': 'http_status:404'}]}})
 
     def delete_tunnel(self, account_id, tunnel_id):
         try:

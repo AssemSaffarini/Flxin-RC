@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{% block title %}Network{% endblock %}
+{% block content %}
+<h3 class="mb-3">Network</h3>
+{% if not net_supported %}
+<div class="alert alert-info">{{ net_reason }}</div>
+{% else %}
+<div id="net-pending" class="alert d-none" role="status" aria-live="polite"></div>
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Network adapters of this PC <span class="text-muted small">({{ hostname }})</span></span>
+        <span class="small text-muted">Managed by: {{ {'networkmanager': 'NetworkManager', 'netplan': 'netplan'}.get(backend, 'not found') }}</span>
+    </div>
+    <div class="card-body small">
+        {% if not backend %}<div class="alert alert-warning">Neither NetworkManager nor netplan was found on this PC, so adapters can be shown
+            but not changed.</div>{% endif %}
+        <div id="net-error" class="alert alert-danger d-none"></div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead><tr><th>Adapter</th><th>Link</th><th>IPv4 address</th><th>Gateway</th><th>DNS</th><th>Mode</th><th>MAC</th><th></th></tr></thead>
+                <tbody id="net-rows"><tr><td colspan="8" class="text-muted">Loading...</td></tr></tbody>
+            </table>
+        </div>
+        <p class="text-muted mt-3 mb-0">After you apply a change you have {{ confirm_seconds }} seconds to open Flxin RC at its address and
+            click <strong>Keep</strong>; otherwise the previous settings come back by themselves. This way a wrong address
+            cannot lock you out of the PC.</p>
+    </div>
+</div>
+
+<div class="modal fade" id="netModal" tabindex="-1" aria-labelledby="net-title" aria-hidden="true">
+    <div class="modal-dialog"><div class="modal-content">
+        <div class="modal-header"><h5 class="modal-title" id="net-title">Adapter</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+        <div class="modal-body">
+            <div id="net-here" class="alert alert-warning small d-none">You are connected to Flxin RC through this adapter. Changing it
+                interrupts this page; go to the new address within {{ confirm_seconds }} seconds and click Keep.</div>
+            <div class="mb-3">
+                <div class="form-check form-check-inline"><input class="form-check-input" type="radio" name="net-mode" id="net-dhcp" value="dhcp">
+                    <label class="form-check-label" for="net-dhcp">DHCP (automatic)</label></div>
+                <div class="form-check form-check-inline"><input class="form-check-input" type="radio" name="net-mode" id="net-static" value="static">
+                    <label class="form-check-label" for="net-static">Static</label></div>
+            </div>
+            <div id="net-static-fields" class="row g-2">
+                <div class="col-7"><label class="form-label" for="net-ip">IP address</label>
+                    <input class="form-control" id="net-ip" placeholder="192.168.1.50" autocomplete="off"></div>
+                <div class="col-5"><label class="form-label" for="net-mask">Subnet mask</label>
+                    <input class="form-control" id="net-mask" placeholder="255.255.255.0" autocomplete="off"></div>
+                <div class="col-12"><label class="form-label" for="net-gw">Gateway <span class="text-muted small">(optional)</span></label>
+                    <input class="form-control" id="net-gw" placeholder="192.168.1.1" autocomplete="off"></div>
+            </div>
+            <div class="mt-2"><label class="form-label" for="net-dns">DNS servers <span class="text-muted small">(optional, comma separated;
+                empty with DHCP = from the DHCP server)</span></label>
+                <input class="form-control" id="net-dns" placeholder="8.8.8.8, 1.1.1.1" autocomplete="off"></div>
+            <div id="net-result" class="mt-3"></div>
+        </div>
+        <div class="modal-footer"><button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+            <button class="btn btn-primary" id="net-apply"><i class="bi bi-check2-circle"></i> Apply</button></div>
+    </div></div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if net_supported %}
+<script>
+let netIfaces = [], netCur = null, netModal = null;
+const KIND = {ethernet: 'bi-ethernet', wifi: 'bi-wifi', mobile: 'bi-broadcast', other: 'bi-hdd-network'};
+function netPost(url, body) {
+    return fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN},
+        body: JSON.stringify(body || {})}).then(r => r.json());
+}
+function netRender(d) {
+    const err = document.getElementById('net-error');
+    err.classList.toggle('d-none', !d.error); err.textContent = d.error || '';
+    netIfaces = d.interfaces;
+    const pending = d.pending && ['applying', 'waiting'].includes(d.pending.state);
+    document.getElementById('net-rows').innerHTML = netIfaces.length ? netIfaces.map(i => {
+        const addrs = i.addresses.map(a => esc(a.address) + '/' + a.prefix).join('<br>') || '<span class="text-muted">-</span>';
+        const link = !i.up ? '<span class="badge bg-secondary">Down</span>' : i.connected
+            ? '<span class="badge bg-success">Connected</span>' + (i.speed ? ' <span class="text-muted">' + (i.speed >= 1000 ? i.speed / 1000 + ' Gb/s' : i.speed + ' Mb/s') + '</span>' : '')
+            : '<span class="badge bg-warning text-dark">No cable</span>';
+        const btn = i.configurable
+            ? '<button class="btn btn-sm btn-outline-primary py-0" data-edit="' + esc(i.name) + '"' + (pending ? ' disabled' : '') + '><i class="bi bi-pencil"></i> Configure</button>'
+            : '<span class="text-muted" title="' + esc(i.why_not) + '"><i class="bi bi-lock"></i> ' + esc(i.why_not) + '</span>';
+        return '<tr><td><i class="bi ' + (KIND[i.kind] || KIND.other) + '"></i> <strong>' + esc(i.name) + '</strong>' +
+            (i.browser_here ? ' <span class="badge bg-info text-dark" title="Your browser reaches Flxin RC through this adapter">this connection</span>' : '') +
+            (i.nm_connection ? '<div class="text-muted">' + esc(i.nm_connection) + '</div>' : '') + '</td>' +
+            '<td>' + link + '</td><td class="mono">' + addrs + '</td><td class="mono">' + esc(i.gateway || '-') + '</td>' +
+            '<td class="mono">' + (i.dns.map(esc).join('<br>') || '-') + '</td>' +
+            '<td>' + (i.mode === 'static' ? 'Static' : i.mode === 'disabled' ? 'Disabled' : 'DHCP') + '</td>' +
+            '<td class="mono text-muted">' + esc(i.mac) + '</td><td class="text-end">' + btn + '</td></tr>';
+    }).join('') : '<tr><td colspan="8" class="text-muted">No network adapters found.</td></tr>';
+    netPending(d.pending);
+}
+function netPending(p) {
+    const box = document.getElementById('net-pending');
+    if (!p || p.state === 'kept' && !box.dataset.shown) { box.classList.add('d-none'); return; }
+    box.dataset.shown = '1';
+    let cls = 'alert-info', h = '';
+    if (p.state === 'applying') h = '<span class="spinner-border spinner-border-sm"></span> Applying new settings to <strong>' + esc(p.name) + '</strong>...';
+    else if (p.state === 'waiting') {
+        cls = 'alert-warning';
+        h = '<strong>' + esc(p.name) + '</strong> now uses the new settings. Keep them? The previous settings come back in <strong>' +
+            p.seconds_left + ' s</strong>.<div class="mt-2"><button class="btn btn-success btn-sm" id="net-keep"><i class="bi bi-check-lg"></i> Keep</button> ' +
+            '<button class="btn btn-outline-secondary btn-sm" id="net-undo"><i class="bi bi-arrow-counterclockwise"></i> Undo now</button></div>';
+    } else if (p.state === 'reverting') h = '<span class="spinner-border spinner-border-sm"></span> Putting back the previous settings of <strong>' + esc(p.name) + '</strong>...';
+    else if (p.state === 'reverted') { cls = 'alert-secondary'; h = 'The previous settings of <strong>' + esc(p.name) + '</strong> were put back.'; }
+    else if (p.state === 'kept') { cls = 'alert-success'; h = 'The new settings of <strong>' + esc(p.name) + '</strong> are kept.'; }
+    else if (p.state === 'failed') { cls = 'alert-danger'; h = 'Changing <strong>' + esc(p.name) + '</strong> failed: ' + esc(p.error || ''); }
+    box.className = 'alert ' + cls; box.innerHTML = h;
+    const k = document.getElementById('net-keep'), u = document.getElementById('net-undo');
+    if (k) k.onclick = () => netPost('{{ url_for("api_network_keep") }}').then(netLoad);
+    if (u) u.onclick = () => netPost('{{ url_for("api_network_undo") }}').then(netLoad);
+}
+function netLoad() {
+    return fetch('{{ url_for("api_network_interfaces") }}').then(r => r.json()).then(netRender).catch(() => {});
+}
+function netSyncMode() {
+    const st = document.getElementById('net-static').checked;
+    document.getElementById('net-static-fields').classList.toggle('d-none', !st);
+}
+document.querySelectorAll('[name=net-mode]').forEach(r => r.addEventListener('change', netSyncMode));
+document.getElementById('net-rows').addEventListener('click', e => {
+    const b = e.target.closest('[data-edit]');
+    if (!b) return;
+    netCur = netIfaces.find(i => i.name === b.dataset.edit);
+    if (!netCur) return;
+    const c = netCur.current;
+    document.getElementById('net-title').textContent = 'Configure ' + netCur.name;
+    document.getElementById(c.mode === 'static' ? 'net-static' : 'net-dhcp').checked = true;
+    document.getElementById('net-ip').value = c.address || '';
+    document.getElementById('net-mask').value = c.address ? netCur.netmask : '255.255.255.0';
+    document.getElementById('net-gw').value = c.gateway || netCur.gateway || '';
+    document.getElementById('net-dns').value = (c.dns || []).join(', ');
+    document.getElementById('net-here').classList.toggle('d-none', !netCur.browser_here);
+    document.getElementById('net-result').innerHTML = '';
+    netSyncMode();
+    if (!netModal) netModal = new bootstrap.Modal(document.getElementById('netModal'));
+    netModal.show();
+});
+const netApply = document.getElementById('net-apply');
+netApply.addEventListener('click', () => {
+    const out = document.getElementById('net-result');
+    const mode = document.getElementById('net-static').checked ? 'static' : 'dhcp';
+    const body = {name: netCur.name, mode: mode, address: document.getElementById('net-ip').value.trim(),
+        netmask: document.getElementById('net-mask').value.trim(), gateway: document.getElementById('net-gw').value.trim(),
+        dns: document.getElementById('net-dns').value};
+    let warn = 'Apply these settings to ' + netCur.name + '?';
+    if (netCur.browser_here) warn += '\n\nYou are connected through this adapter: the page will lose its connection.' +
+        (mode === 'dhcp' ? ' With DHCP the new address is given by the DHCP server (see your router).' : '');
+    if (!confirm(warn)) return;
+    netApply.disabled = true;
+    netPost('{{ url_for("api_network_apply") }}', body).then(res => {
+        if (!res.success) { out.innerHTML = '<div class="alert alert-danger mb-0">' + esc(res.error) + '</div>'; return; }
+        let h = '<div class="alert alert-info mb-0">' + esc(res.message) + '.';
+        if (res.new_url) h += ' Open <a href="' + esc(res.new_url) + '">' + esc(res.new_url) + '</a> and click <strong>Keep</strong> within {{ confirm_seconds }} seconds.';
+        else if (res.browser_here) h += ' Find the new address (DHCP) and open Flxin RC there, then click <strong>Keep</strong> within {{ confirm_seconds }} seconds.';
+        out.innerHTML = h + '</div>';
+        if (!res.browser_here) setTimeout(() => { netModal.hide(); netLoad(); }, 800);
+    }).catch(e => { out.innerHTML = '<div class="alert alert-danger mb-0">' + esc(e) + '</div>'; })
+      .finally(() => { netApply.disabled = false; });
+});
+netLoad();
+setInterval(netLoad, 3000);
+</script>
+{% endif %}
+{% endblock %}

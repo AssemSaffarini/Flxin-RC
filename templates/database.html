@@ -18,7 +18,38 @@
         <p class="small text-muted">Current connection: <span class="mono">{{ masked }}</span></p>
         <form method="POST" id="db-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <div class="row g-3">
+            {% set b = cfg.db.builtin %}
+            {% if builtin_available %}
+            <div class="mb-3">
+                <label class="form-label fw-semibold d-block">Use</label>
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="radio" name="db_mode" id="db_mode_builtin" value="builtin" {% if cfg.db.mode == 'builtin' %}checked{% endif %}>
+                    <label class="form-check-label" for="db_mode_builtin">Built-in database (runs on this PC with Flxin RC)</label>
+                </div>
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="radio" name="db_mode" id="db_mode_custom" value="custom" {% if cfg.db.mode != 'builtin' %}checked{% endif %}>
+                    <label class="form-check-label" for="db_mode_custom">Other database</label>
+                </div>
+            </div>
+            <div id="builtin-fields" class="mb-2">
+                {% if builtin_default_pw %}
+                <div class="alert alert-warning small py-2"><i class="bi bi-exclamation-triangle"></i>
+                    The built-in database still uses the default password <code>flxinrc</code>. Change it below before loggers
+                    outside this network use it.</div>
+                {% endif %}
+                <p class="small mb-1">Loggers connect to it with these settings (SQL Integration page of each logger):</p>
+                <table class="table table-sm small mb-2" style="max-width:640px">
+                    <tr><th style="width:35%">On this network</th><td class="mono">{{ pc_host }} &nbsp; port {{ b.public_port }}</td></tr>
+                    <tr><th>From anywhere</th><td>{% if db_hostname %}<span class="mono">{{ db_hostname }}</span>, tick
+                        <i>Connect through Cloudflare Tunnel</i> on the logger{% else %}<span class="text-muted">Not published.
+                        Turn it on in <a href="{{ url_for('remote_access') }}">Remote Access</a>.</span>{% endif %}</td></tr>
+                    <tr><th>Database</th><td class="mono">{{ b.database }}</td></tr>
+                    <tr><th>Username</th><td class="mono">{{ b.username }}</td></tr>
+                    <tr><th>Password</th><td>{{ 'flxinrc (default)' if builtin_default_pw else 'set (changed from the default)' }}</td></tr>
+                </table>
+            </div>
+            {% else %}<input type="hidden" name="db_mode" value="custom">{% endif %}
+            <div class="row g-3" id="custom-fields">
                 <div class="col-md-6"><label class="form-label" for="host">Host</label>
                     <input class="form-control" id="host" name="host" value="{{ cfg.db.host }}"></div>
                 <div class="col-md-2"><label class="form-label" for="port">Port</label>
@@ -62,6 +93,23 @@
         </form>
     </div>
 </div>
+{% if builtin_available %}
+<div class="card" id="builtin-pw-card">
+    <div class="card-header">Built-in database password</div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('database_builtin_password') }}" class="row g-3 align-items-end" style="max-width:720px">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="col-md-5"><label class="form-label" for="new_password">New password for <span class="mono">{{ cfg.db.builtin.username }}</span></label>
+                <input class="form-control" id="new_password" name="new_password" type="password" minlength="8" autocomplete="new-password" required></div>
+            <div class="col-md-4"><label class="form-label" for="confirm_password">Repeat it</label>
+                <input class="form-control" id="confirm_password" name="confirm_password" type="password" minlength="8" autocomplete="new-password" required></div>
+            <div class="col-md-3"><button class="btn btn-outline-primary w-100" type="submit"><i class="bi bi-key"></i> Change password</button></div>
+            <div class="col-12 form-text mt-1">Changes the password inside PostgreSQL. Loggers using this database need the new
+                password in their SQL Integration page. Required before the database can be published through Cloudflare.</div>
+        </form>
+    </div>
+</div>
+{% endif %}
 <div class="card" id="tables-card">
     <div class="card-header d-flex justify-content-between align-items-center">
         <span>Tables</span>
@@ -109,9 +157,17 @@
 {% endblock %}
 {% block scripts %}
 <script>
+function dbMode() { const r = document.querySelector('input[name="db_mode"]:checked'); return r ? r.value : 'custom'; }
+function syncDbMode() {
+    const bi = dbMode() === 'builtin', bf = document.getElementById('builtin-fields');
+    if (bf) bf.style.display = bi ? '' : 'none';
+    document.getElementById('custom-fields').style.display = bi ? 'none' : '';
+}
+document.querySelectorAll('input[name="db_mode"]').forEach(r => r.addEventListener('change', syncDbMode));
+syncDbMode();
 document.getElementById('test-btn').addEventListener('click', () => {
     const f = document.getElementById('db-form'), out = document.getElementById('test-result');
-    const body = {};
+    const body = {db_mode: dbMode()};
     ['host', 'port', 'database', 'username', 'password', 'sslmode', 'connection_string'].forEach(k => body[k] = f.elements[k].value);
     out.innerHTML = '<div class="text-muted">Testing...</div>';
     fetch('{{ url_for("database_test") }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN}, body: JSON.stringify(body)})

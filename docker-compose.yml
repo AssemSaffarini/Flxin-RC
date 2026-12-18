@@ -1,17 +1,19 @@
-# Flxin RC + PostgreSQL
-#   copy .env.example to .env and set the passwords, then:
-#   docker compose up -d --build
+# Flxin RC + built-in PostgreSQL
+#   docker compose up -d --build        (optional: copy .env.example to .env to change ports/passwords)
 # Web GUI: http://<pc>:${WEB_PORT}   OPC UA: opc.tcp://<pc>:${OPC_PORT}/flxinrc
-# PostgreSQL is published on ${POSTGRES_PORT} so loggers can reach it (e.g. through a Cloudflare Tunnel).
+# Built-in PostgreSQL: <pc>:${POSTGRES_PORT}, database/user/password flxinrc by default.
+#   Change the password from Flxin RC (Database page). Loggers elsewhere can reach it through
+#   Cloudflare: Remote Access page -> publish the database.
 
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-flxin_rc}
-      POSTGRES_USER: ${POSTGRES_USER:-flxin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-flxinrc}
+      POSTGRES_USER: ${POSTGRES_USER:-flxinrc}
+      # only used when the database is created the first time; change it later from Flxin RC
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flxinrc}
       TZ: ${TZ:-UTC}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
@@ -31,21 +33,25 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      RC_DB_HOST: postgres
-      RC_DB_PORT: "5432"
-      RC_DB_NAME: ${POSTGRES_DB:-flxin_rc}
-      RC_DB_USER: ${POSTGRES_USER:-flxin}
-      RC_DB_PASSWORD: ${POSTGRES_PASSWORD}
-      RC_DB_SSLMODE: disable
+      # the built-in database (Database page -> Built-in database)
+      RC_BUILTIN_DB_HOST: postgres
+      RC_BUILTIN_DB_PORT: "5432"
+      RC_BUILTIN_DB_NAME: ${POSTGRES_DB:-flxinrc}
+      RC_BUILTIN_DB_USER: ${POSTGRES_USER:-flxinrc}
+      RC_BUILTIN_DB_PASSWORD: ${POSTGRES_PASSWORD:-flxinrc}
+      RC_BUILTIN_DB_PUBLIC_PORT: ${POSTGRES_PORT:-5432}
       RC_WEB_PORT: "8080"
       RC_OPC_PORT: ${OPC_PORT:-4840}
       RC_OPC_USERNAME: ${OPC_USERNAME:-}
       RC_OPC_PASSWORD: ${OPC_PASSWORD:-}
+      # the container runs as a normal user, which cannot open port 502: it listens on 5020
+      RC_MODBUS_PORT: "5020"
       TZ: ${TZ:-UTC}
     ports:
       - "${WEB_PORT:-8080}:8080"
       # same port inside and outside, so the endpoint URL the server announces is reachable
       - "${OPC_PORT:-4840}:${OPC_PORT:-4840}"
+      - "${MODBUS_PORT:-502}:5020"
     volumes:
       - rc_data:/data
 

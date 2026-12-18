@@ -23,7 +23,7 @@ RUN useradd --system --uid 1000 rc \
 USER rc
 VOLUME ["/data"]
 
-EXPOSE 8080 4840
+EXPOSE 8080 4840 5020
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD python -c "import urllib.request,os; urllib.request.urlopen('http://127.0.0.1:%s/login' % os.environ.get('RC_WEB_PORT', '8080'), timeout=4)"
 

@@ -52,6 +52,9 @@
             <li class="nav-item me-3 small text-white-50" id="nav-opc-status">
                 <span class="dot {{ 'dot-on' if opc_status.running else 'dot-off' }}"></span>OPC UA
             </li>
+            <li class="nav-item me-3 small text-white-50" id="nav-mb-status">
+                <span class="dot {{ 'dot-on' if modbus_status.running else 'dot-off' }}"></span>Modbus
+            </li>
             <li class="nav-item">
                 <a class="nav-link" href="{{ url_for('account') }}"><i class="bi bi-person-circle"></i> {{ current_user.username }}
                     <span class="badge bg-secondary">{{ current_user.role }}</span></a>
@@ -72,8 +75,10 @@
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'events' %}active{% endif %}" href="{{ url_for('events') }}"><i class="bi bi-journal-text"></i> Event Log</a></li>
         {% if current_user.role == 'admin' %}
         <li class="side-title">Settings</li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'network_settings' %}active{% endif %}" href="{{ url_for('network_settings') }}"><i class="bi bi-ethernet"></i> Network</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'database_settings' %}active{% endif %}" href="{{ url_for('database_settings') }}"><i class="bi bi-database"></i> Database</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'opc_settings' %}active{% endif %}" href="{{ url_for('opc_settings') }}"><i class="bi bi-diagram-3"></i> OPC UA Server</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'modbus_settings' %}active{% endif %}" href="{{ url_for('modbus_settings') }}"><i class="bi bi-grid-3x3"></i> Modbus Server</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'remote_access' %}active{% endif %}" href="{{ url_for('remote_access') }}"><i class="bi bi-cloud-arrow-up"></i> Remote Access</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'users' %}active{% endif %}" href="{{ url_for('users') }}"><i class="bi bi-people"></i> Users</a></li>
         {% endif %}
@@ -113,10 +118,12 @@
         if (sec < 3600) return Math.floor(sec / 60) + ' min ago';
         return Math.floor(sec / 3600) + ' h ago';
     }
-    function setNavStatus(db, opc) {
-        const d = document.querySelector('#nav-db-status .dot'), o = document.querySelector('#nav-opc-status .dot');
-        if (d) d.className = 'dot ' + (db && db.connected ? 'dot-on' : 'dot-off');
-        if (o) o.className = 'dot ' + (opc && opc.running ? 'dot-on' : 'dot-off');
+    function setNavStatus(db, opc, mb) {
+        const d = document.querySelector('#nav-db-status .dot'), o = document.querySelector('#nav-opc-status .dot'),
+              m = document.querySelector('#nav-mb-status .dot');
+        if (d && db) d.className = 'dot ' + (db.connected ? 'dot-on' : 'dot-off');
+        if (o && opc) o.className = 'dot ' + (opc.running ? 'dot-on' : 'dot-off');
+        if (m && mb) m.className = 'dot ' + (mb.running ? 'dot-on' : 'dot-off');
     }
 </script>
 {% block scripts %}{% endblock %}

@@ -24,6 +24,7 @@
                     <tr><th>Tunnel (Cloudflare)</th><td><span class="badge bg-secondary" id="ra-tunnel">-</span> <span class="small text-muted" id="ra-conns"></span></td></tr>
                     <tr><th>Tunnel in Flxin RC</th><td><span class="badge bg-secondary" id="ra-service">-</span> <span class="small text-muted" id="ra-local-conns"></span></td></tr>
                     <tr><th>Login (Cloudflare Access)</th><td id="ra-access">-</td></tr>
+                    <tr><th>Database for loggers</th><td id="ra-db">-</td></tr>
                 </table>
             </div>
             <div class="col-md-6">
@@ -106,6 +107,29 @@
                 <textarea class="form-control" id="ra_access_emails" rows="2" placeholder="you@company.com, colleague@company.com, @company.com">{{ ra.access_emails or '' }}</textarea>
                 <div class="form-text">Separate with commas or new lines. <code>@company.com</code> allows everyone with that email domain.</div>
             </div>
+
+            {% if builtin_available %}
+            <hr>
+            <div class="form-check form-switch">
+                <input class="form-check-input" type="checkbox" id="ra_db_enabled" {% if ra.db_enabled %}checked{% endif %} {% if builtin_default_pw %}disabled{% endif %}>
+                <label class="form-check-label fw-semibold" for="ra_db_enabled">Also publish the built-in database for loggers in other places</label>
+            </div>
+            <div class="form-text mb-2">Loggers anywhere can then use the database at its own address. On each logger, tick
+                <b>Connect through Cloudflare Tunnel</b> in SQL Integration and enter that address as the server; the logger runs
+                cloudflared for it by itself. The database password still protects it, so keep it strong.</div>
+            {% if builtin_default_pw %}
+            <div class="alert alert-warning small py-2"><i class="bi bi-exclamation-triangle"></i> The built-in database still has the
+                default password <code>flxinrc</code>. <a href="{{ url_for('database_settings') }}">Change it on the Database page</a>
+                first; publishing is blocked until then.</div>
+            {% endif %}
+            <div id="ra-db-fields" class="row g-3">
+                <div class="col-md-3">
+                    <label class="form-label" for="ra_db_subdomain">Database subdomain</label>
+                    <input type="text" class="form-control" id="ra_db_subdomain" value="{{ ra.db_subdomain or 'db' }}">
+                </div>
+                <div class="col-md-9 d-flex align-items-end small pb-2">Loggers connect to&nbsp;<code id="ra-db-preview">db.…</code></div>
+            </div>
+            {% endif %}
         </div>
 
         <!-- token mode -->
@@ -178,6 +202,9 @@
             <li>Open the tunnel → <b>Routes</b> tab → <b>Add route → Published application</b>. Enter the subdomain, pick your
                 domain and set the Service URL to <code>{{ default_service }}</code>.</li>
             <li>To add a login, create an application under <b>Zero Trust → Access controls → Applications</b>.</li>
+            <li>To publish the built-in database too, add a second published application route with type <b>TCP</b> and
+                URL <code>postgres:5432</code> on its own subdomain (for example <code>db</code>). Do not put an Access login on
+                that one; the database password protects it.</li>
         </ol>
         <p>Use this mode if you do not want an API token stored in Flxin RC; the tunnel token can only run that one tunnel.</p>
         <h6>Notes</h6>
@@ -231,12 +258,22 @@ document.addEventListener('DOMContentLoaded', function () {
         $('ra-local-hint').textContent = loc.replace(/^(https?):\/\//, (m, p) => p.toUpperCase() + ' → ');
     }
     const syncAccess = () => $('ra-access-fields').style.display = $('ra_access_enabled').checked ? '' : 'none';
+    function syncDb() {
+        if (!$('ra_db_enabled')) return;
+        $('ra-db-fields').style.display = $('ra_db_enabled').checked ? '' : 'none';
+        $('ra-db-preview').textContent = ($('ra_db_subdomain').value.trim().toLowerCase() || 'db') + '.' +
+            ($('ra_domain').value.trim().toLowerCase() || 'yourdomain.com');
+    }
+    if ($('ra_db_enabled')) {
+        $('ra_db_enabled').addEventListener('change', syncDb);
+        ['ra_db_subdomain', 'ra_domain'].forEach(id => $(id).addEventListener('input', syncDb));
+    }
     document.querySelectorAll('input[name="ra_mode"]').forEach(r => r.addEventListener('change', syncMode));
     ['ra_subdomain', 'ra_domain', 'ra_local_service'].forEach(id => $(id).addEventListener('input', syncPreview));
     $('ra_access_enabled').addEventListener('change', syncAccess);
     [['ra_show_api', 'ra_api_token'], ['ra_show_tok', 'ra_tunnel_token']].forEach(([b, i]) =>
         $(b).addEventListener('click', () => $(i).type = $(i).type === 'password' ? 'text' : 'password'));
-    syncMode(); syncPreview(); syncAccess();
+    syncMode(); syncPreview(); syncAccess(); syncDb();
 
     // ---- status
     const badge = (el, text, cls) => { el.textContent = text; el.className = 'badge ' + cls; };
@@ -261,6 +298,7 @@ document.addEventListener('DOMContentLoaded', function () {
             }
             $('ra-access').innerHTML = s.mode === 'token' ? '<span class="text-muted">Managed in the Cloudflare dashboard</span>' :
                 (!s.configured ? '-' : s.access_enabled ? '<span class="badge bg-success">on</span>' : '<span class="badge bg-warning text-dark">off</span>');
+            $('ra-db').innerHTML = s.db_hostname ? '<code>' + esc(s.db_hostname) + '</code>' : '<span class="text-muted">Not published</span>';
             $('ra-mode').textContent = s.mode === 'token' ? 'Tunnel token' : 'API token';
             $('ra-tname').textContent = s.tunnel_name || s.tunnel_id || '-';
             $('ra-version').textContent = s.cloudflared || 'missing: rebuild the Docker image';
@@ -312,7 +350,8 @@ document.addEventListener('DOMContentLoaded', function () {
         const body = {mode: mode(), local_service: $('ra_local_service').value};
         if (mode() === 'api') Object.assign(body, {api_token: $('ra_api_token').value, domain: $('ra_domain').value,
             subdomain: $('ra_subdomain').value, replace_dns: $('ra_replace_dns').checked,
-            access_enabled: $('ra_access_enabled').checked, access_emails: $('ra_access_emails').value});
+            access_enabled: $('ra_access_enabled').checked, access_emails: $('ra_access_emails').value,
+            db_enabled: !!($('ra_db_enabled') && $('ra_db_enabled').checked), db_subdomain: $('ra_db_subdomain') ? $('ra_db_subdomain').value : ''});
         else Object.assign(body, {tunnel_token: $('ra_tunnel_token').value, public_url: $('ra_public_url').value});
         if (mode() === 'api' && !body.access_enabled &&
             !confirm('Without the Cloudflare login, anyone who finds the address can reach the Flxin RC login page. Continue?')) return;
