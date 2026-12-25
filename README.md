@@ -50,11 +50,16 @@ The OPC UA node ids and Modbus addresses are the same as in database mode.
 Good to know:
 
 - Until a logger is changed too, its points keep the last value and show the logger as offline.
-- A logger can only send its own data and read its own commands. The broker listens on 127.0.0.1 only.
+- A logger can only send its own data and read its own commands. The broker listens on 127.0.0.1 only, unless the local network is allowed.
 - A write that is older than 10 seconds when it arrives is refused by the logger, and Flxin RC never repeats a write.
 - The MQTT address must not be behind a Cloudflare Access login. If loggers cannot connect although the address
   is right, check that Cloudflare Bot Fight Mode is off.
-- Ports: `mqtt.port` (1883) and `mqtt.ws_port` (9001) in `rc_config.json`.
+- The broker is part of Flxin RC (nothing to install or run separately). Its settings are on the *Logger Connection* page.
+- Loggers on the same network as Flxin RC can connect without Cloudflare: turn on **Allow loggers on this network**, then
+  use the PC's IP address, port 9002 and TLS off on the logger. This traffic is not encrypted. In Docker the port is
+  `MQTT_PORT` in `.env`.
+- **Messages** on the *Logger Connection* page shows the latest messages received from and sent to a logger, for MQTT and for
+  the database. The logger has the same popup on its *Flxin RC Connection* page. Kept in memory only.
 - Message format: [docs/mqtt_protocol.md](docs/mqtt_protocol.md).
 
 ## Install on a Linux PC (recommended for a dedicated PC)

@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 
 import config_store
+from message_log import MessageLog, values_text
 from remote_db import TablesNotReady
 
 BOOL_TYPES = ('bool', 'boolean')
@@ -39,6 +40,7 @@ class Monitor:
         self._own_writes = {}                 # (gateway_id, point_id) -> (value, source, username)
         self._first_tick = True
         self.link = None                      # MqttLink, set by app.py
+        self.messages = MessageLog()          # replaced by the one of the MQTT link, so both sources share it
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = None
@@ -174,6 +176,8 @@ class Monitor:
                 'gateway_id': gid, 'name': name, 'description': (reg or {}).get('description') or '',
                 'registered': reg is not None, 'created_at': fmt((reg or {}).get('created_at')),
                 'online': bool(online and reg is not None), 'last_seen': fmt(last_seen),
+                # our clock when we saw it arrive; before that only the logger's own time is known
+                'received_at': fmt(observed_at or last_seen),
                 'last_seen_ago': int((now - observed_at).total_seconds()) if observed_at else None,
                 'interval': interval, 'offline_after': threshold, 'status': (hb or {}).get('status'),
                 'points': len(rows), 'writable_points': sum(1 for r in rows if r.get('writable')),
@@ -247,6 +251,8 @@ class Monitor:
             if gid not in loggers:
                 self.log_event('info', 'logger', f"Logger '{old['name']}' removed", gateway_id=gid)
 
+        if writes:
+            self._note_messages(prev, loggers, points)
         for key, p in points.items() if writes else ():
             old = prev['points'].get(key)
             if old is None:
@@ -262,6 +268,28 @@ class Monitor:
             elif not old['rc_write'] and p['rc_write'] and (p['gateway_id'], p['point_id']) not in self._own_writes:
                 self.log_event('info', 'write', f"Write of {p['pending_value']} to {label} requested by another "
                                                 f"database client", gateway_id=p['gateway_id'])
+
+    def _note_messages(self, prev, loggers, points):
+        """Database mode: what changed in the tables is what the logger sent."""
+        changed = {}
+        for p in points.values():
+            old, gid = prev['points'].get(p['key']), p['gateway_id']
+            if old is None:
+                continue
+            if old['rc_write'] and not p['rc_write']:
+                self.messages.add(gid, 'in', 'ack', f"{p['point_name']}: {p['write_status'] or 'done'}",
+                                  {'point_id': p['point_id'], 'value': p['value'], 'write_status': p['write_status']})
+            elif not p['rc_write'] and (old['value'], old['value_ts']) != (p['value'], p['value_ts']):
+                changed.setdefault(gid, []).append(p)
+        for gid, ps in changed.items():
+            self.messages.add(gid, 'in', 'values', values_text([[p['point_id'], p['value']] for p in ps],
+                                                               {p['point_id']: p['point_name'] for p in ps}),
+                              {'values': [[p['point_id'], p['value'], p['value_ts']] for p in ps]})
+        for gid, lg in loggers.items():
+            old = prev['loggers'].get(gid)
+            if old and lg['last_seen'] and old['last_seen'] != lg['last_seen']:
+                self.messages.add(gid, 'in', 'hb', f"{lg['points']} points, {lg['status']}",
+                                  {'last_seen': lg['last_seen'], 'interval_seconds': lg['interval'], 'status': lg['status']})
 
     # ---------------- writes ----------------
     def validate_write(self, gateway_id, point_id, value):
@@ -339,6 +367,8 @@ class Monitor:
                                                f"in the database", gateway_id=gateway_id, username=username)
             raise WriteRejected('not_writable', 'Point is not writable in the database')
         self._own_writes[(gateway_id, point_id)] = (v, source, username)
+        self.messages.add(gateway_id, 'out', 'write', f"Set {p['point_name']} to {v:g} ({source}{' ' + username if username else ''})",
+                          {'point_id': point_id, 'value': v, 'rc_write': 1})
         self.log_event('info', 'write', f"Write of {v:g} to {label} sent to the logger [{source}]",
                        gateway_id=gateway_id, username=username)
         self.refresh_now()

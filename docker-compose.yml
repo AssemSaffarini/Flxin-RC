@@ -46,12 +46,15 @@ services:
       RC_OPC_PASSWORD: ${OPC_PASSWORD:-}
       # the container runs as a normal user, which cannot open port 502: it listens on 5020
       RC_MODBUS_PORT: "5020"
+      # loggers on the same network connect here when it is turned on (Logger Connection page)
+      RC_MQTT_LAN_PORT: ${MQTT_PORT:-9002}
       TZ: ${TZ:-UTC}
     ports:
       - "${WEB_PORT:-8080}:8080"
       # same port inside and outside, so the endpoint URL the server announces is reachable
       - "${OPC_PORT:-4840}:${OPC_PORT:-4840}"
       - "${MODBUS_PORT:-502}:5020"
+      - "${MQTT_PORT:-9002}:${MQTT_PORT:-9002}"
     volumes:
       - rc_data:/data
 

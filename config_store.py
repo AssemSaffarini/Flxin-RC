@@ -21,7 +21,8 @@ CONFIG_PATH = os.path.join(INSTANCE_DIR, 'rc_config.json')
 DEFAULTS = {
     # how the loggers reach Flxin RC: 'database' (shared PostgreSQL) or 'mqtt' (mqtt_link.py). Only one runs.
     'data_source': 'database',
-    'mqtt': {'port': 1883, 'ws_port': 9001, 'ws_host': '127.0.0.1'},
+    'mqtt': {'port': 1883, 'ws_port': 9001, 'ws_host': '127.0.0.1',
+             'lan_enabled': False, 'lan_port': 9002},     # loggers on the same network, without Cloudflare
     'db': {
         # 'builtin' = the PostgreSQL container that runs next to Flxin RC (docker compose),
         # 'custom'  = any other PostgreSQL (fields below or connection_string)
@@ -85,7 +86,7 @@ _ENV = {  # env var -> (section, key, type)
     'RC_DB_SSLMODE': ('db', 'sslmode', str), 'RC_DB_URL': ('db', 'connection_string', str),
     'RC_OPC_PORT': ('opc', 'port', int), 'RC_OPC_USERNAME': ('opc', 'username', str),
     'RC_OPC_PASSWORD': ('opc', 'password', str), 'RC_WEB_PORT': (None, 'web_port', int),
-    'RC_MODBUS_PORT': ('modbus', 'port', int),
+    'RC_MODBUS_PORT': ('modbus', 'port', int), 'RC_MQTT_LAN_PORT': ('mqtt', 'lan_port', int),
 }
 _ENV_BUILTIN = {  # the built-in PostgreSQL container (set by docker-compose.yml)
     'RC_BUILTIN_DB_HOST': ('host', str), 'RC_BUILTIN_DB_PORT': ('port', int), 'RC_BUILTIN_DB_NAME': ('database', str),
@@ -115,6 +116,17 @@ def _defaults():
     # a fresh install inside docker compose starts on the built-in database
     if out['db']['builtin']['host']:
         out['db']['mode'] = 'builtin'
+    return out
+
+
+def mqtt_settings():
+    """Broker settings. In Docker the network port is the one docker-compose.yml publishes, so the
+    environment wins over a saved value."""
+    out = dict(load()['mqtt'])
+    fixed = os.environ.get('RC_MQTT_LAN_PORT', '')
+    out['lan_port_fixed'] = fixed.isdigit()
+    if out['lan_port_fixed']:
+        out['lan_port'] = int(fixed)
     return out
 
 

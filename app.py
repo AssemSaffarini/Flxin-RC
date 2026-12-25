@@ -96,6 +96,7 @@ def _mqtt_users():
 
 mqtt_link = mqtt_link_mod.MqttLink(log_event, monitor.refresh_now, _mqtt_users)
 monitor.link = mqtt_link
+monitor.messages = mqtt_link.messages
 opc = RCOpcServer(monitor, log_event)
 modbus = RCModbusServer(monitor, log_event)
 net_changer = net_config.NetworkChanger(log_event)
@@ -311,6 +312,7 @@ def delete_logger(gateway_id):
             mqtt_link.reload_users()
         else:
             remote.delete_gateway(gateway_id, purge_data=purge)
+        mqtt_link.messages.drop(gateway_id)
         log_event('warning', 'logger', f"Logger {gateway_id} unregistered{' and its data deleted' if purge else ''}",
                   gateway_id=gateway_id, username=current_user.username)
         flash('Logger removed. It can no longer connect to Flxin RC.', 'success')
@@ -573,6 +575,12 @@ def _mqtt_address():
     return ra.get('mqtt_hostname') if ra.get('mqtt_enabled') else ''
 
 
+def _mqtt_lan_host():
+    """Address of this PC as the browser knows it, for loggers on the same network ('' = unknown)."""
+    host = request.host.rsplit(':', 1)[0]
+    return host if re.fullmatch(r'\d+(\.\d+){3}', host) and not host.startswith('127.') else ''
+
+
 def _check_gateway_id(gid):
     # "rc" is a topic of Flxin RC itself
     return bool(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', gid)) and gid.lower() != 'rc'
@@ -589,10 +597,18 @@ def _mqtt_add_logger(gid, name, desc):
 @login_required
 @role_required('admin')
 def logger_connection():
+    rows = [{'gateway_id': r.gateway_id, 'name': r.name, 'has_password': bool(r.password_hash), 'mqtt': True,
+             'set_at': r.password_set_at} for r in MqttLogger.query.all()]
+    if not _mqtt_mode():
+        seen = {r['gateway_id'] for r in rows}
+        rows += [{'gateway_id': g, 'name': l['name'], 'mqtt': False} for g, l in monitor.state['loggers'].items()
+                 if l['registered'] and g not in seen]
+    rows.sort(key=lambda r: (r['name'] or r['gateway_id']).lower())
     return render_template('logger_connection.html', source=config_store.load()['data_source'],
                            mqtt_status=mqtt_link.status(), mqtt_address=_mqtt_address(),
+                           broker=config_store.mqtt_settings(), lan_host=_mqtt_lan_host(),
                            setup=request.args.get('setup') or '',
-                           loggers=MqttLogger.query.order_by(MqttLogger.name).all())
+                           loggers=rows)
 
 
 @app.route('/api/logger-connection/source', methods=['POST'])
@@ -630,7 +646,7 @@ def api_logger_source():
             config_store.update(None, {'data_source': new})
             try:
                 if new == 'mqtt':
-                    mqtt_link.start(config_store.load()['mqtt'])
+                    mqtt_link.start(config_store.mqtt_settings())
                 else:
                     mqtt_link.stop()
             except Exception:
@@ -659,14 +675,89 @@ def api_logger_source():
         _switch_lock.release()
 
 
+@app.route('/api/mqtt/broker', methods=['POST'])
+@login_required
+@role_required('admin')
+def api_mqtt_broker():
+    """action: save (settings) | restart. New settings that do not work are taken back."""
+    p = request.get_json(silent=True) or {}
+    old, cfg = config_store.mqtt_settings(), config_store.load()
+    fixed = old.pop('lan_port_fixed')
+    new = dict(old)
+    if p.get('action') == 'save':
+        try:
+            new.update(lan_enabled=bool(p.get('lan_enabled')), port=int(p.get('port')), ws_port=int(p.get('ws_port')))
+            if not fixed:
+                new['lan_port'] = int(p.get('lan_port'))
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'error': 'Ports must be whole numbers'}), 400
+        ports = [new['port'], new['ws_port'], new['lan_port']]
+        used = {int(cfg.get('web_port') or 8080): 'the web page', int(cfg['opc'].get('port') or 4840): 'the OPC UA server',
+                int(cfg['modbus'].get('port') or 502): 'the Modbus server'}
+        if any(not 1024 <= x <= 65535 for x in ports):
+            return jsonify({'success': False, 'error': 'Ports must be 1024-65535'}), 400
+        if len(set(ports)) != 3:
+            return jsonify({'success': False, 'error': 'The three ports must be different'}), 400
+        for x in ports:
+            if x in used:
+                return jsonify({'success': False, 'error': f'Port {x} is used by {used[x]}'}), 400
+    elif p.get('action') != 'restart':
+        return jsonify({'success': False, 'error': 'Unknown action'}), 400
+    elif not mqtt_link.running:
+        return jsonify({'success': False, 'error': 'The broker is off. It runs while MQTT is selected.'}), 409
+    if not _switch_lock.acquire(blocking=False):
+        return jsonify({'success': False, 'error': 'A change is already running'}), 409
+    try:
+        if mqtt_link.status()['pending_writes']:
+            return jsonify({'success': False, 'error': 'Some writes are still waiting for a logger. Try again when they '
+                                                       'are finished.'}), 409
+        if new != old:
+            config_store.update('mqtt', new)
+        if mqtt_link.running and (new != old or p['action'] == 'restart'):
+            def start():
+                monitor.switch(lambda: mqtt_link.start(config_store.mqtt_settings()))
+                end = time.time() + 6
+                while time.time() < end and mqtt_link.broker.state == 'starting':
+                    time.sleep(0.1)
+                return mqtt_link.connected
+            if not start():
+                why = mqtt_link.broker.last_error or 'no answer from the broker'
+                if new != old:
+                    config_store.update('mqtt', old)
+                    start()
+                    why += '. The old settings are active again.'
+                log_event('error', 'mqtt', f'MQTT broker could not start: {why}', username=current_user.username)
+                return jsonify({'success': False, 'error': f'The broker could not start: {why}'}), 500
+        note = ''
+        if new['ws_port'] != old['ws_port'] and _mqtt_address():
+            note = (' The tunnel port changed: ' + ('open Remote Access and press Connect again.'
+                    if cfg['remote_access'].get('mode') == 'api' else
+                    f"change the route in Cloudflare to http://127.0.0.1:{new['ws_port']}."))
+        what = 'settings saved' if p['action'] == 'save' else 'restarted'
+        log_event('info', 'mqtt', f'MQTT broker {what}' + (f" (local network: {'port %d' % new['lan_port'] if new['lan_enabled'] else 'off'})"
+                                                           if p['action'] == 'save' else ''), username=current_user.username)
+        return jsonify({'success': True, 'message': f'Broker {what}.{note}'})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)[:300]}), 500
+    finally:
+        _switch_lock.release()
+
+
 @app.route('/api/mqtt/status')
 @login_required
 @role_required('admin')
 def api_mqtt_status():
-    st = monitor.state['loggers'] if _mqtt_mode() else {}
+    st = monitor.state['loggers']
     return jsonify(dict(mqtt_link.status(), source=config_store.load()['data_source'], address=_mqtt_address(),
-                        loggers={g: {'online': l['online'], 'last_seen': l['last_seen'], 'points': l['points']}
+                        loggers={g: {'online': l['online'], 'received_at': l['received_at'], 'ago': l['last_seen_ago'], 'points': l['points']}
                                  for g, l in st.items()}))
+
+
+@app.route('/api/loggers/<gateway_id>/messages')
+@login_required
+@role_required('admin')
+def api_logger_messages(gateway_id):
+    return jsonify({'source': config_store.load()['data_source'], 'messages': mqtt_link.messages.get(gateway_id)})
 
 
 @app.route('/api/mqtt/log')
@@ -1027,7 +1118,7 @@ def _ra_run_remove(username):
 @role_required('admin')
 def remote_access():
     ra = _ra_cfg()
-    return render_template('remote_access.html', ra=ra, public_url=_ra_url(ra),
+    return render_template('remote_access.html', mqtt_ws_port=config_store.load()['mqtt'].get('ws_port') or 9001, ra=ra, public_url=_ra_url(ra),
                            api_token_mask=_ra_mask(ra.get('api_token')),
                            tunnel_token_mask=_ra_mask(ra.get('tunnel_token') if ra.get('mode') == 'token' else ''),
                            tunnel_name=f"flxin-rc-{ra['install_id']}",
@@ -1418,7 +1509,7 @@ def start_services():
     log_event('info', 'system', f'{APP_FULL_NAME} {APP_VERSION} started')
     if cfg.get('data_source') == 'mqtt':
         try:
-            mqtt_link.start(cfg['mqtt'])
+            mqtt_link.start(config_store.mqtt_settings())
         except Exception as e:
             log_event('error', 'mqtt', f'The MQTT link could not start: {e}')
     monitor.tick()                 # first snapshot before the OPC server builds its nodes

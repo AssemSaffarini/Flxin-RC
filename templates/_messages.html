@@ -1,0 +1,72 @@
+{# Popup with the latest messages between a logger and Flxin RC. Same file in both projects.
+   Open it with openMessages(url, title); url returns {"messages": [...], "source": "mqtt" | "database"}. #}
+<div class="modal fade" id="msgModal" tabindex="-1" aria-labelledby="msg-title" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">
+        <div class="modal-header"><h5 class="modal-title" id="msg-title">Messages</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+        <div class="modal-body">
+            <div class="d-flex flex-wrap gap-3 align-items-center mb-2">
+                <select class="form-select form-select-sm" id="msg-dir" aria-label="Direction" style="width:auto">
+                    <option value="">Received and sent</option><option value="in">Received only</option><option value="out">Sent only</option></select>
+                <div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="msg-routine">
+                    <label class="form-check-label small" for="msg-routine">Show heartbeats and clock messages</label></div>
+                <span class="small text-muted ms-auto" id="msg-info" role="status"></span>
+            </div>
+            <div class="table-responsive"><table class="table table-sm small align-top mb-0">
+                <thead><tr><th>Time</th><th>Direction</th><th>Type</th><th>Message</th></tr></thead><tbody id="msg-rows"></tbody></table></div>
+        </div>
+        <div class="modal-footer"><span class="small text-muted me-auto">Updates by itself. Kept in memory: the last 60 messages and the last 10 heartbeat and clock messages, until a restart.</span>
+            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button></div>
+    </div></div>
+</div>
+<script>
+const openMessages = (function () {
+    const $ = id => document.getElementById(id);
+    const KINDS = {status: 'Status', meta: 'Point list', values: 'Values', hb: 'Heartbeat', ack: 'Write result', write: 'Write', cmd: 'Request', time: 'Clock', bad: 'Error'};
+    let url = '', timer = null, modal = null, rows = [], shown = '';
+    const open = new Set();
+    function cell(tr, node, cls) { const td = document.createElement('td'); td.className = cls || ''; td.append(node); tr.append(td); return td; }
+    function badge(text, cls) { const b = document.createElement('span'); b.className = 'badge ' + cls; b.textContent = text; return b; }
+    function pretty(p) { try { return JSON.stringify(JSON.parse(p)); } catch (e) { return p; } }
+    function render() {
+        const dir = $('msg-dir').value, all = $('msg-routine').checked;
+        const list = rows.filter(m => (!dir || m.dir === dir) && (all || !['hb', 'time'].includes(m.kind)));
+        const key = dir + all + list.map(m => m.id).join();
+        if (key === shown) return;
+        shown = key;
+        const body = $('msg-rows'); body.replaceChildren();
+        list.forEach(m => {
+            const tr = document.createElement('tr');
+            cell(tr, m.ts, 'text-nowrap font-monospace');
+            cell(tr, m.dir === 'in' ? badge('Received', 'bg-success') : badge('Sent', 'bg-primary'));
+            cell(tr, KINDS[m.kind] || m.kind, 'text-nowrap' + (m.kind === 'bad' ? ' text-danger' : ''));
+            if (m.payload) {
+                const d = document.createElement('details'), s = document.createElement('summary'), pre = document.createElement('pre');
+                s.textContent = m.text; pre.textContent = pretty(m.payload);
+                pre.className = 'bg-light border rounded p-2 mb-0 mt-1'; pre.style.cssText = 'white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto';
+                d.open = open.has(m.id); d.addEventListener('toggle', () => d.open ? open.add(m.id) : open.delete(m.id));
+                d.append(s, pre); cell(tr, d).style.wordBreak = 'break-word';
+            } else cell(tr, m.text);
+            body.append(tr);
+        });
+        if (!list.length) { const tr = document.createElement('tr'); cell(tr, rows.length ? 'Only heartbeats and clock messages, or none in this direction.' : 'No messages yet.', 'text-muted').colSpan = 4; body.append(tr); }
+    }
+    function load() {
+        const u = url;
+        fetch(u).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(d => {
+            if (u !== url) return;
+            rows = d.messages; $('msg-info').textContent = 'Through ' + (d.source === 'mqtt' ? 'MQTT' : 'the database'); render();
+        }).catch(e => { $('msg-info').textContent = 'Could not load the messages (' + e.message + ')'; });
+    }
+    return function (u, title) {
+        url = u; rows = []; shown = ''; open.clear();
+        $('msg-title').textContent = title; $('msg-rows').replaceChildren(); $('msg-info').textContent = 'Loading...';
+        if (!modal) {
+            modal = new bootstrap.Modal($('msgModal'));
+            $('msgModal').addEventListener('hidden.bs.modal', () => { clearInterval(timer); timer = null; });
+            ['msg-dir', 'msg-routine'].forEach(i => $(i).addEventListener('change', render));
+        }
+        modal.show(); load(); clearInterval(timer); timer = setInterval(load, 2000);
+    };
+})();
+</script>

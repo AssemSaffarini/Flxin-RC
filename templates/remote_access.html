@@ -169,7 +169,7 @@
             <div class="row g-3 mt-0"><div class="col-md-4">
                 <label class="form-label" for="ra_mqtt_host">MQTT address for loggers (optional)</label>
                 <input type="text" class="form-control" id="ra_mqtt_host" placeholder="mqtt.yourdomain.com" value="{{ ra.mqtt_hostname if ra.mode == 'token' else '' }}">
-            </div><div class="col-md-8 d-flex align-items-end form-text">Add a second Published application route for it in the same tunnel, with Service URL&nbsp;<code>http://127.0.0.1:9001</code>.</div></div>
+            </div><div class="col-md-8 d-flex align-items-end form-text">Add a second Published application route for it in the same tunnel, with Service URL&nbsp;<code>http://127.0.0.1:{{ mqtt_ws_port }}</code>.</div></div>
             <div class="form-text">In Cloudflare (<b>Networking → Tunnels</b> → your tunnel → <b>Routes</b>), add a <b>Published application</b> route whose Service URL is
                 <code id="ra-local-hint">HTTP → localhost:80</code>.</div>
         </div>

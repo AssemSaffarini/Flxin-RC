@@ -1,0 +1,30 @@
+{# Where the values of the OPC UA / Modbus server come from. Updates itself. #}
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center"><span>Data source</span><span id="ds-badge" class="badge bg-secondary">-</span></div>
+    <div class="card-body small">
+        <div>Values come from: <strong id="ds-name">-</strong> &middot; <a href="{{ url_for('logger_connection') }}">Logger Connection</a></div>
+        <div>Last data received: <strong id="ds-last">-</strong></div>
+        <div class="text-danger" id="ds-error"></div>
+        <div class="table-responsive mt-2" style="max-height:240px;overflow:auto"><table class="table table-sm mb-0">
+            <thead><tr><th>Logger</th><th>Status</th><th>Last received</th><th>Newest reading</th></tr></thead><tbody id="ds-rows"></tbody></table></div>
+    </div>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+    const $ = id => document.getElementById(id);
+    const when = l => l.received_at ? esc(l.received_at) + (l.last_seen_ago != null ? ' <span class="text-muted">(' + ago(l.last_seen_ago) + ')</span>' : '') : '-';
+    function load() {
+        fetch('{{ url_for("api_state") }}').then(r => r.json()).then(s => {
+            const ls = s.loggers.filter(l => l.registered), last = ls.filter(l => l.received_at).sort((a, b) => a.received_at < b.received_at ? 1 : -1)[0];
+            $('ds-name').textContent = s.db.source === 'mqtt' ? 'MQTT' : 'Database';
+            $('ds-badge').textContent = s.db.connected ? 'Connected' : 'Not connected'; $('ds-badge').className = 'badge ' + (s.db.connected ? 'bg-success' : 'bg-danger');
+            $('ds-last').innerHTML = last ? when(last) + ' <span class="fw-normal">from ' + esc(last.name) + '</span>' : 'nothing yet';
+            $('ds-error').textContent = s.db.error || '';
+            $('ds-rows').innerHTML = ls.map(l => '<tr><td>' + esc(l.name) + '</td><td><span class="dot ' + (l.online ? 'dot-on"></span>Online' : 'dot-off"></span>Offline') +
+                '</td><td class="text-nowrap">' + when(l) + '</td><td class="text-nowrap">' + esc(l.last_data || '-') + '</td></tr>').join('') || '<tr><td colspan="4" class="text-muted">No registered loggers.</td></tr>';
+            setNavStatus(s.db, s.opc, s.modbus);
+        }).catch(() => {});
+    }
+    load(); setInterval(load, 3000);
+});
+</script>

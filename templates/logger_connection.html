@@ -26,36 +26,58 @@
 <div class="card">
     <div class="card-header d-flex justify-content-between align-items-center"><span>MQTT broker</span><span class="badge bg-secondary" id="mq-state">-</span></div>
     <div class="card-body small">
-        <div>Address for loggers:
-            {% if mqtt_address %}<code>{{ mqtt_address }}</code>, port 443, path <code>/mqtt</code>, TLS on
-            {% else %}<span class="text-danger">not published yet.</span> Turn on <b>Also publish MQTT for loggers</b> on the <a href="{{ url_for('remote_access') }}">Remote Access</a> page.{% endif %}</div>
+        <p class="text-muted">The broker is built into Flxin RC. It starts and stops with the MQTT connection above; there is nothing else to install.</p>
+        <table class="table table-sm mb-3"><tbody>
+            <tr><th style="width:220px">Loggers in other places</th><td>{% if mqtt_address %}<code>{{ mqtt_address }}</code>, port 443, TLS on (through Cloudflare)
+                {% else %}<span class="text-danger">Not published yet.</span> Turn on <b>Also publish MQTT for loggers</b> on the <a href="{{ url_for('remote_access') }}">Remote Access</a> page.{% endif %}</td></tr>
+            <tr><th>Loggers on this network</th><td>{% if broker.lan_enabled %}<code>{{ lan_host or 'IP address of this PC' }}</code>, port {{ broker.lan_port }}, TLS off{% else %}Off{% endif %}</td></tr>
+        </tbody></table>
+        <div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="bk-lan" {% if broker.lan_enabled %}checked{% endif %}>
+            <label class="form-check-label" for="bk-lan">Allow loggers on this network to connect directly, without Cloudflare</label></div>
+        <div class="text-muted mb-3">Each logger still needs its password, but the traffic is not encrypted. Use it only on a network you trust.</div>
+        <div class="row g-3">
+            <div class="col-sm-4"><label class="form-label" for="bk-lan-port">Port for this network</label>
+                <input class="form-control form-control-sm" type="number" min="1024" max="65535" id="bk-lan-port" value="{{ broker.lan_port }}" {% if broker.lan_port_fixed %}disabled{% endif %}>
+                {% if broker.lan_port_fixed %}<div class="form-text">Set by Docker: MQTT_PORT in the .env file.</div>{% endif %}</div>
+            <div class="col-sm-4"><label class="form-label" for="bk-ws">Cloudflare Tunnel port (internal)</label>
+                <input class="form-control form-control-sm" type="number" min="1024" max="65535" id="bk-ws" value="{{ broker.ws_port }}"></div>
+            <div class="col-sm-4"><label class="form-label" for="bk-port">Flxin RC port (internal)</label>
+                <input class="form-control form-control-sm" type="number" min="1024" max="65535" id="bk-port" value="{{ broker.port }}"></div>
+        </div>
+        <div class="text-muted mt-1">Change the internal ports only if another program on this PC uses them. Saving restarts the broker; the loggers reconnect by themselves.</div>
+        <div id="bk-result" class="mt-2" role="status" aria-live="polite"></div>
         <div class="text-danger mt-1" id="mq-error"></div>
+        <button class="btn btn-sm btn-primary mt-2" id="bk-save"><i class="bi bi-check-lg"></i> Save broker settings</button>
+        <button class="btn btn-sm btn-outline-secondary mt-2" id="bk-restart" {% if source != 'mqtt' %}disabled{% endif %}><i class="bi bi-arrow-clockwise"></i> Restart broker</button>
         <button class="btn btn-sm btn-outline-secondary mt-2" id="mq-log-btn"><i class="bi bi-journal-text"></i> Broker log</button>
         <pre class="bg-light border rounded p-2 mt-2 d-none" id="mq-log" style="max-height:300px;overflow:auto;white-space:pre-wrap"></pre>
     </div>
 </div>
 <div class="card">
-    <div class="card-header d-flex justify-content-between align-items-center"><span>Logger logins for MQTT</span>
-        {% if source == 'mqtt' %}<a class="btn btn-sm btn-dark" href="{{ url_for('dashboard') }}"><i class="bi bi-plus-lg"></i> Register on the Loggers page</a>{% endif %}</div>
+    <div class="card-header d-flex justify-content-between align-items-center"><span>Loggers</span>
+        <a class="btn btn-sm btn-dark" href="{{ url_for('dashboard') }}"><i class="bi bi-plus-lg"></i> Register on the Loggers page</a></div>
     <div class="table-responsive"><table class="table table-sm align-middle mb-0">
-        <thead><tr><th>Logger</th><th>Gateway ID</th><th>Status</th><th>Password</th><th></th></tr></thead>
+        <thead><tr><th>Logger</th><th>Gateway ID</th><th>Status</th><th>Last received</th><th>MQTT password</th><th></th></tr></thead>
         <tbody>{% for l in loggers %}
-            <tr><td>{{ l.name or l.gateway_id }}</td><td class="mono">{{ l.gateway_id }}</td><td data-online="{{ l.gateway_id }}">-</td>
-                <td>{% if l.password_hash %}Set {{ l.password_set_at.strftime('%Y-%m-%d %H:%M') if l.password_set_at }}{% else %}<span class="text-danger">None, cannot connect</span>{% endif %}</td>
-                <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-primary" data-pw="{{ l.gateway_id }}" data-has="{{ 1 if l.password_hash else 0 }}"><i class="bi bi-key"></i> {{ 'New password' if l.password_hash else 'Create password' }}</button>
-                    {% if l.password_hash %}<button class="btn btn-sm btn-outline-danger" data-revoke="{{ l.gateway_id }}">Revoke</button>{% endif %}</td></tr>
-        {% else %}<tr><td colspan="5" class="text-muted">No loggers yet. {% if source == 'mqtt' %}Register one on the Loggers page.{% else %}They are copied or registered after you change to MQTT.{% endif %}</td></tr>{% endfor %}</tbody>
+            <tr><td>{{ l.name or l.gateway_id }}</td><td class="mono">{{ l.gateway_id }}</td><td data-online="{{ l.gateway_id }}">-</td><td class="small" data-last="{{ l.gateway_id }}">-</td>
+                <td>{% if not l.mqtt %}<span class="text-muted">Not used with the database</span>{% elif l.has_password %}Set {{ l.set_at.strftime('%Y-%m-%d %H:%M') if l.set_at }}{% else %}<span class="text-danger">None, cannot connect</span>{% endif %}</td>
+                <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-msg="{{ l.gateway_id }}" data-name="{{ l.name or l.gateway_id }}"><i class="bi bi-chat-left-text"></i> Messages</button>
+                    {% if l.mqtt %}<button class="btn btn-sm btn-outline-primary" data-pw="{{ l.gateway_id }}" data-has="{{ 1 if l.has_password else 0 }}"><i class="bi bi-key"></i> {{ 'New password' if l.has_password else 'Create password' }}</button>
+                    {% if l.has_password %}<button class="btn btn-sm btn-outline-danger" data-revoke="{{ l.gateway_id }}">Revoke</button>{% endif %}{% endif %}</td></tr>
+        {% else %}<tr><td colspan="6" class="text-muted">No loggers yet. Register one on the Loggers page.</td></tr>{% endfor %}</tbody>
     </table></div>
 </div>
 <div class="modal fade" id="pwModal" tabindex="-1" data-bs-backdrop="static" aria-labelledby="pw-title" aria-hidden="true"><div class="modal-dialog"><div class="modal-content">
     <div class="modal-header"><h5 class="modal-title" id="pw-title">Enter this on the logger</h5></div>
     <div class="modal-body"><p class="small">On the logger open <b>Flxin RC Connection</b>, choose <b>MQTT</b> and enter:</p>
-        <table class="table table-sm"><tr><th>Address</th><td class="mono" id="pw-host"></td></tr><tr><th>Port</th><td class="mono">443</td></tr>
+        <table class="table table-sm"><tr><th>Address</th><td class="mono" id="pw-host"></td></tr><tr><th>Port, TLS</th><td class="mono">443, TLS on</td></tr>
+            {% if broker.lan_enabled %}<tr><th>Or on this network</th><td class="mono">{{ lan_host or 'IP address of this PC' }}, port {{ broker.lan_port }}, TLS off</td></tr>{% endif %}
             <tr><th>Gateway ID</th><td class="mono" id="pw-gid"></td></tr><tr><th>Password</th><td class="mono" id="pw-value" style="word-break:break-all"></td></tr></table>
         <div class="alert alert-warning small mb-0">Copy the password now. It is shown only once.</div></div>
     <div class="modal-footer"><button class="btn btn-outline-secondary" id="pw-copy"><i class="bi bi-clipboard"></i> Copy password</button>
         <button class="btn btn-primary" id="pw-done">Done</button></div>
 </div></div></div>
+{% include "_messages.html" %}
 {% endblock %}
 {% block scripts %}
 <script>
@@ -92,11 +114,23 @@ document.querySelectorAll('[data-revoke]').forEach(b => b.addEventListener('clic
     if (confirm('Revoke this login? The logger is disconnected at once.'))
         post('{{ url_for("api_mqtt_logger") }}', {gateway_id: b.dataset.revoke, action: 'revoke'}).then(r => r.success ? location.reload() : alert(r.error));
 }));
+document.querySelectorAll('[data-msg]').forEach(b => b.addEventListener('click', () =>
+    openMessages('/api/loggers/' + encodeURIComponent(b.dataset.msg) + '/messages', 'Messages with ' + b.dataset.name)));
 el('pw-copy').addEventListener('click', () => {
     const t = document.createElement('textarea'); t.value = el('pw-value').textContent; el('pwModal').appendChild(t); t.select();
     document.execCommand('copy'); t.remove(); el('pw-copy').textContent = 'Copied';
 });
 el('pw-done').addEventListener('click', () => location.href = '{{ url_for("logger_connection") }}');
+function broker(body) {
+    ['bk-save', 'bk-restart'].forEach(i => el(i).disabled = true);
+    el('bk-result').innerHTML = '<span class="spinner-border spinner-border-sm"></span> Working...';
+    const show = (ok, text) => { el('bk-result').innerHTML = '<div class="alert py-2 mb-0 alert-' + (ok ? 'success' : 'danger') + '">' + esc(text) + '</div>';
+        el('bk-save').disabled = false; el('bk-restart').disabled = SOURCE !== 'mqtt'; };
+    post('{{ url_for("api_mqtt_broker") }}', body).then(r => { show(r.success, r.success ? r.message : r.error);
+        if (r.success && body.action === 'save') setTimeout(() => location.reload(), 3000); }).catch(e => show(false, e));
+}
+el('bk-save').addEventListener('click', () => broker({action: 'save', lan_enabled: el('bk-lan').checked, lan_port: el('bk-lan-port').value, ws_port: el('bk-ws').value, port: el('bk-port').value}));
+el('bk-restart').addEventListener('click', () => { if (confirm('Restart the broker? The loggers reconnect by themselves.')) broker({action: 'restart'}); });
 el('mq-log-btn').addEventListener('click', () => { el('mq-log').classList.remove('d-none');
     fetch('{{ url_for("api_mqtt_log") }}').then(r => r.json()).then(r => el('mq-log').textContent = r.log || '(empty)'); });
 function poll() {
@@ -105,6 +139,8 @@ function poll() {
         const [t, c] = !s.installed ? ['Not installed', 'bg-danger'] : !s.running ? ['Off', 'bg-secondary'] : s.connected ? ['Running', 'bg-success'] : ['Not connected', 'bg-danger'];
         b.textContent = t; b.className = 'badge ' + c;
         el('mq-error').textContent = s.running && s.error ? s.error : '';
+        document.querySelectorAll('[data-last]').forEach(td => { const l = s.loggers[td.dataset.last];
+            td.innerHTML = l && l.received_at ? esc(l.received_at) + ' <span class="text-muted">' + (l.ago != null ? '(' + ago(l.ago) + ')' : '') + '</span>' : '-'; });
         document.querySelectorAll('[data-online]').forEach(td => { const l = s.loggers[td.dataset.online];
             td.innerHTML = !l ? '<span class="text-muted">-</span>' : l.online ? '<span class="dot dot-on"></span>Online' : '<span class="dot dot-off"></span>Offline'; });
     }).catch(() => {});

@@ -4,8 +4,8 @@
   MqttLink         Flxin RC's own MQTT client; keeps the latest state of every logger and turns it
                    into the same loggers / points dictionaries the database source produces
 
-Message format: docs/mqtt_protocol.md. The broker listens on 127.0.0.1 only; loggers reach the
-WebSocket listener through the Cloudflare Tunnel.
+Message format: docs/mqtt_protocol.md. Loggers reach the WebSocket listener on 127.0.0.1 through
+the Cloudflare Tunnel; a second listener for the local network is optional.
 """
 import base64
 import collections
@@ -28,6 +28,7 @@ from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
 
 import config_store
+from message_log import MessageLog, values_text
 from monitor import WriteRejected, fmt, is_bool_point
 
 ROOT = 'flxin/v1'
@@ -121,6 +122,8 @@ class MosquittoBroker:
                             f'pattern write {ROOT}/%u/up/#\npattern read {ROOT}/%u/down/#\n'
                             f'pattern read {ROOT}/rc/time\n'))
         d = self._dir
+        lan = ([f"listener {int(self._cfg.get('lan_port') or 9002)} 0.0.0.0", 'protocol websockets',
+                'use_username_as_clientid true'] if self._cfg.get('lan_enabled') else [])
         return self._write('mosquitto.conf', '\n'.join([
             'per_listener_settings false', 'allow_anonymous false',
             f'password_file {d}/passwd', f'acl_file {d}/acl',
@@ -128,7 +131,7 @@ class MosquittoBroker:
             'log_dest stdout', 'log_type error', 'log_type warning', 'log_type notice', 'connection_messages true',
             f"listener {int(self._cfg.get('port') or 1883)} 127.0.0.1", 'use_username_as_clientid true',
             f"listener {int(self._cfg.get('ws_port') or 9001)} {self._cfg.get('ws_host') or '127.0.0.1'}",
-            'protocol websockets', 'use_username_as_clientid true', '']))
+            'protocol websockets', 'use_username_as_clientid true', *lan, '']))
 
     def start(self, cfg, users):
         if not mosquitto_path():
@@ -196,7 +199,7 @@ class MosquittoBroker:
                     line = line.rstrip()
                     self.lines.append(line)
                     if gen == self._gen and 'Error:' in line:
-                        self.last_error = line[-300:]
+                        self.last_error = line.split('Error:', 1)[1].strip().rstrip('.')[:300]
                 proc.wait()
             with self._lock:
                 if gen != self._gen:
@@ -278,6 +281,7 @@ class MqttLink:
         self.log_event = log_event
         self.on_change = on_change             # wake the monitor
         self.get_users = get_users             # () -> {gateway_id: {'name','description','created_at','password_hash'}}
+        self.messages = MessageLog()
         self.broker = MosquittoBroker(lambda level, msg: log_event(level, 'mqtt', msg))
         self.registry = {}
         self.connected = False
@@ -419,15 +423,36 @@ class MqttLink:
             d = json.loads(msg.payload)
             if not isinstance(d, dict):
                 raise ValueError('not a JSON object')
+            self.messages.add(gid, 'in', kind, self._describe(gid, kind, d) + (' (kept by the broker)' if msg.retain else ''), msg.payload)
             with self._lock:
                 self._handle(gid, kind, d, msg.retain)
         except Exception as e:                 # a bad message must never stop the client
+            if gid in self.registry:
+                self.messages.add(gid, 'in', 'bad', f'Message not accepted: {e}', msg.payload)
             if time.time() - self._bad.get(gid, 0) > 60:
                 self._bad[gid] = time.time()
                 self.log_event('warning', 'mqtt', f'Bad MQTT message on {msg.topic[:120]}: {str(e)[:150]}',
                                gateway_id=gid if gid in self.registry else None)
         else:
             self.on_change()
+
+    def _describe(self, gid, kind, d):
+        """One line for the message popup."""
+        try:
+            lg = self._l.get(gid)
+            names = {i: p['point_name'] for i, p in lg.meta['points'].items()} if lg and lg.meta else {}
+            if kind == 'values':
+                return values_text(d['values'], names, d.get('full'))
+            if kind == 'ack':
+                name = names.get(d.get('point_id')) or f"point {d.get('point_id')}"
+                return f"{name}: written, value {d.get('value')}" if d.get('ok') else f"{name}: FAILED: {d.get('message')}"
+            if kind == 'status':
+                return 'Logger online' if d.get('online') else 'Logger offline'
+            if kind == 'hb':
+                return f"{d.get('points')} points, {d.get('status')}"
+            return f"Point list ({len(d['points'])} points)" if kind == 'meta' else kind
+        except Exception:
+            return kind
 
     def _handle(self, gid, kind, d, retained):
         lg = self._l.setdefault(gid, _Logger())
@@ -495,7 +520,7 @@ class MqttLink:
                          kwargs={'gateway_id': w['gid'], 'username': w['username']}, daemon=True).start()
 
     # ---------------- sending ----------------
-    def _publish(self, topic, payload, qos=1, expiry=None):
+    def _publish(self, topic, payload, qos=1, expiry=None, text=''):
         c = self._client
         if not c or not self.connected:
             return False
@@ -503,16 +528,26 @@ class MqttLink:
         if expiry:
             props = Properties(PacketTypes.PUBLISH)
             props.MessageExpiryInterval = expiry
-        return c.publish(topic, json.dumps(payload), qos=qos, properties=props).rc == mqtt.MQTT_ERR_SUCCESS
+        body = json.dumps(payload)
+        if c.publish(topic, body, qos=qos, properties=props).rc != mqtt.MQTT_ERR_SUCCESS:
+            return False
+        kind = topic.rsplit('/', 1)[1]
+        if kind == 'time':                         # goes to every logger that is connected
+            for gid in [g for g in list(self._l) if self._online(g, 0)]:
+                self.messages.add(gid, 'out', kind, text, body)
+        else:
+            gid = topic.split('/')[2]
+            self.messages.add(gid, 'out', kind, text + ('' if self._online(gid, 0) else ' (logger offline)'), body)
+        return True
 
     def _send_time(self):
-        self._publish(f'{ROOT}/rc/time', {'ts': int(time.time() * 1000)}, qos=0)
+        self._publish(f'{ROOT}/rc/time', {'ts': int(time.time() * 1000)}, qos=0, text='Clock of Flxin RC')
 
     def _ask_snapshot(self, gid):
         lg = self._l.setdefault(gid, _Logger())
         if time.monotonic() - lg.snapshot_asked > 5:
             lg.snapshot_asked = time.monotonic()
-            self._publish(f'{ROOT}/{gid}/down/cmd', {'cmd': 'snapshot'})
+            self._publish(f'{ROOT}/{gid}/down/cmd', {'cmd': 'snapshot'}, text='Send all values')
 
     def is_pending(self, gid, pid):
         return (gid, pid) in self._pending
@@ -530,7 +565,8 @@ class MqttLink:
             self._pending[(gid, pid)] = w
             ok = self._publish(f'{ROOT}/{gid}/down/write',
                                {'id': w['id'], 'point_id': pid, 'value': value, 'ts': int(time.time() * 1000),
-                                'ttl_ms': WRITE_TTL_MS}, expiry=WRITE_TTL_MS // 1000)
+                                'ttl_ms': WRITE_TTL_MS}, expiry=WRITE_TTL_MS // 1000,
+                               text=f"Set {label.rsplit(' / ', 1)[-1]} to {value:g} ({source}{' ' + username if username else ''})")
             if not ok:
                 del self._pending[(gid, pid)]
                 raise WriteRejected('database', 'The MQTT broker did not take the write')
@@ -593,7 +629,7 @@ class MqttLink:
                 loggers[gid] = {
                     'gateway_id': gid, 'name': name, 'description': reg.get('description') or '', 'registered': True,
                     'created_at': fmt(reg.get('created_at')), 'online': self._online(gid, offline_after),
-                    'last_seen': fmt(lg.last_seen),
+                    'last_seen': fmt(lg.last_seen), 'received_at': fmt(lg.last_seen),
                     'last_seen_ago': int(time.monotonic() - lg.last_rx) if lg.last_rx is not None else None,
                     'interval': meta['heartbeat_s'], 'offline_after': self._limit(lg, offline_after),
                     'status': lg.status_text, 'points': len(meta['points']),
