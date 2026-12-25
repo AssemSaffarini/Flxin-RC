@@ -25,6 +25,7 @@
                     <tr><th>Tunnel in Flxin RC</th><td><span class="badge bg-secondary" id="ra-service">-</span> <span class="small text-muted" id="ra-local-conns"></span></td></tr>
                     <tr><th>Login (Cloudflare Access)</th><td id="ra-access">-</td></tr>
                     <tr><th>Database for loggers</th><td id="ra-db">-</td></tr>
+                    <tr><th>MQTT for loggers</th><td id="ra-mqtt">-</td></tr>
                 </table>
             </div>
             <div class="col-md-6">
@@ -108,6 +109,22 @@
                 <div class="form-text">Separate with commas or new lines. <code>@company.com</code> allows everyone with that email domain.</div>
             </div>
 
+            <hr>
+            <div class="form-check form-switch">
+                <input class="form-check-input" type="checkbox" id="ra_mqtt_enabled" {% if ra.mqtt_enabled %}checked{% endif %}>
+                <label class="form-check-label fw-semibold" for="ra_mqtt_enabled">Also publish MQTT for loggers in other places</label>
+            </div>
+            <div class="form-text mb-2">Loggers connect to this address when <a href="{{ url_for('logger_connection') }}">Logger Connection</a>
+                is set to MQTT. Each logger needs its own password from that page. The Cloudflare login above does not cover this
+                address, because loggers cannot use a login page.</div>
+            <div id="ra-mqtt-fields" class="row g-3">
+                <div class="col-md-3">
+                    <label class="form-label" for="ra_mqtt_subdomain">MQTT subdomain</label>
+                    <input type="text" class="form-control" id="ra_mqtt_subdomain" value="{{ ra.mqtt_subdomain or 'mqtt' }}">
+                </div>
+                <div class="col-md-9 d-flex align-items-end small pb-2">Loggers connect to&nbsp;<code id="ra-mqtt-preview"></code></div>
+            </div>
+
             {% if builtin_available %}
             <hr>
             <div class="form-check form-switch">
@@ -149,6 +166,10 @@
                     <input type="text" class="form-control" id="ra_public_url" placeholder="site1.yourdomain.com" value="{{ ra.hostname if ra.mode == 'token' and ra.hostname else '' }}">
                 </div>
             </div>
+            <div class="row g-3 mt-0"><div class="col-md-4">
+                <label class="form-label" for="ra_mqtt_host">MQTT address for loggers (optional)</label>
+                <input type="text" class="form-control" id="ra_mqtt_host" placeholder="mqtt.yourdomain.com" value="{{ ra.mqtt_hostname if ra.mode == 'token' else '' }}">
+            </div><div class="col-md-8 d-flex align-items-end form-text">Add a second Published application route for it in the same tunnel, with Service URL&nbsp;<code>http://127.0.0.1:9001</code>.</div></div>
             <div class="form-text">In Cloudflare (<b>Networking → Tunnels</b> → your tunnel → <b>Routes</b>), add a <b>Published application</b> route whose Service URL is
                 <code id="ra-local-hint">HTTP → localhost:80</code>.</div>
         </div>
@@ -264,6 +285,14 @@ document.addEventListener('DOMContentLoaded', function () {
         $('ra-db-preview').textContent = ($('ra_db_subdomain').value.trim().toLowerCase() || 'db') + '.' +
             ($('ra_domain').value.trim().toLowerCase() || 'yourdomain.com');
     }
+    function syncMqtt() {
+        $('ra-mqtt-fields').style.display = $('ra_mqtt_enabled').checked ? '' : 'none';
+        $('ra-mqtt-preview').textContent = ($('ra_mqtt_subdomain').value.trim().toLowerCase() || 'mqtt') + '.' +
+            ($('ra_domain').value.trim().toLowerCase() || 'yourdomain.com');
+    }
+    $('ra_mqtt_enabled').addEventListener('change', syncMqtt);
+    ['ra_mqtt_subdomain', 'ra_domain'].forEach(id => $(id).addEventListener('input', syncMqtt));
+    syncMqtt();
     if ($('ra_db_enabled')) {
         $('ra_db_enabled').addEventListener('change', syncDb);
         ['ra_db_subdomain', 'ra_domain'].forEach(id => $(id).addEventListener('input', syncDb));
@@ -298,6 +327,7 @@ document.addEventListener('DOMContentLoaded', function () {
             }
             $('ra-access').innerHTML = s.mode === 'token' ? '<span class="text-muted">Managed in the Cloudflare dashboard</span>' :
                 (!s.configured ? '-' : s.access_enabled ? '<span class="badge bg-success">on</span>' : '<span class="badge bg-warning text-dark">off</span>');
+            $('ra-mqtt').innerHTML = s.mqtt_hostname ? '<code>' + esc(s.mqtt_hostname) + '</code>' : '<span class="text-muted">Not published</span>';
             $('ra-db').innerHTML = s.db_hostname ? '<code>' + esc(s.db_hostname) + '</code>' : '<span class="text-muted">Not published</span>';
             $('ra-mode').textContent = s.mode === 'token' ? 'Tunnel token' : 'API token';
             $('ra-tname').textContent = s.tunnel_name || s.tunnel_id || '-';
@@ -351,8 +381,9 @@ document.addEventListener('DOMContentLoaded', function () {
         if (mode() === 'api') Object.assign(body, {api_token: $('ra_api_token').value, domain: $('ra_domain').value,
             subdomain: $('ra_subdomain').value, replace_dns: $('ra_replace_dns').checked,
             access_enabled: $('ra_access_enabled').checked, access_emails: $('ra_access_emails').value,
-            db_enabled: !!($('ra_db_enabled') && $('ra_db_enabled').checked), db_subdomain: $('ra_db_subdomain') ? $('ra_db_subdomain').value : ''});
-        else Object.assign(body, {tunnel_token: $('ra_tunnel_token').value, public_url: $('ra_public_url').value});
+            db_enabled: !!($('ra_db_enabled') && $('ra_db_enabled').checked), db_subdomain: $('ra_db_subdomain') ? $('ra_db_subdomain').value : '',
+            mqtt_enabled: $('ra_mqtt_enabled').checked, mqtt_subdomain: $('ra_mqtt_subdomain').value});
+        else Object.assign(body, {tunnel_token: $('ra_tunnel_token').value, public_url: $('ra_public_url').value, mqtt_host: $('ra_mqtt_host').value});
         if (mode() === 'api' && !body.access_enabled &&
             !confirm('Without the Cloudflare login, anyone who finds the address can reach the Flxin RC login page. Continue?')) return;
         $('ra-connect').disabled = true;

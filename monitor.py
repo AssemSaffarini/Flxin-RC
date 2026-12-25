@@ -20,7 +20,7 @@ def is_bool_point(p):
 
 
 class WriteRejected(Exception):
-    """kind: unknown | not_writable | offline | invalid | disabled | database"""
+    """kind: unknown | not_writable | offline | invalid | disabled | database | busy"""
 
     def __init__(self, kind, message):
         super().__init__(message)
@@ -38,6 +38,7 @@ class Monitor:
         self._observed = {}                   # gateway_id -> (last_seen value, RC time it changed)
         self._own_writes = {}                 # (gateway_id, point_id) -> (value, source, username)
         self._first_tick = True
+        self.link = None                      # MqttLink, set by app.py
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = None
@@ -64,8 +65,10 @@ class Monitor:
                 self.tick()
             except Exception as e:  # never let the thread die
                 self.log_event('error', 'system', f'Monitor error: {e}')
-            interval = max(1, int(config_store.load().get('monitor_interval_seconds') or 5))
-            self._wake.wait(interval)
+            cfg = config_store.load()
+            interval = max(1, int(cfg.get('monitor_interval_seconds') or 5))
+            if self._wake.wait(interval) and cfg.get('data_source') == 'mqtt':
+                self._stop.wait(0.2)          # MQTT values arrive in bursts: handle them together
             self._wake.clear()
 
     # ---------------- refresh ----------------
@@ -73,7 +76,39 @@ class Monitor:
         with self._tick_lock:
             self._tick()
 
+    def switch(self, change):
+        """Run change() (which selects the other source) with the monitor paused, then start from an
+        empty state so values of the old source are never shown as current."""
+        with self._tick_lock:
+            try:
+                change()
+            finally:
+                self.state = {'db': {'connected': False, 'tables_ready': False, 'error': 'Starting', 'last_ok': None,
+                                     'cycle_ms': None, 'url': '', 'source': config_store.load()['data_source']},
+                              'loggers': {}, 'points': {}, 'refreshed_at': None}
+                self._observed, self._own_writes, self._first_tick = {}, {}, True
+                self._tick()
+
     def _tick(self):
+        if config_store.load().get('data_source') == 'mqtt':
+            self._tick_mqtt()
+        else:
+            self._tick_db()
+            self.state['db']['source'] = 'database'
+
+    def _tick_mqtt(self):
+        cfg = config_store.load()
+        started, prev, st = time.time(), self.state, self.link.status()
+        loggers, points = self.link.build(int(cfg.get('offline_after_seconds') or 0))
+        self._log_changes(prev, loggers, points, writes=False)       # the link logs its writes itself
+        self.state = {'db': {'connected': st['connected'], 'tables_ready': True, 'error': st['error'],
+                             'last_ok': st['last_ok'], 'cycle_ms': int((time.time() - started) * 1000),
+                             'url': 'MQTT broker', 'source': 'mqtt'},
+                      'loggers': loggers, 'points': points, 'refreshed_at': fmt(datetime.now())}
+        self._first_tick = False
+        self._notify()
+
+    def _tick_db(self):
         cfg = config_store.load()
         started = time.time()
         prev = self.state
@@ -186,7 +221,7 @@ class Monitor:
             except Exception as e:
                 self.log_event('error', 'system', f'State listener error: {e}')
 
-    def _log_changes(self, prev, loggers, points):
+    def _log_changes(self, prev, loggers, points, writes=True):
         first = self._first_tick or (not prev['db']['connected'] and not prev['loggers'])
         for gid, lg in loggers.items():
             old = prev['loggers'].get(gid)
@@ -212,7 +247,7 @@ class Monitor:
             if gid not in loggers:
                 self.log_event('info', 'logger', f"Logger '{old['name']}' removed", gateway_id=gid)
 
-        for key, p in points.items():
+        for key, p in points.items() if writes else ():
             old = prev['points'].get(key)
             if old is None:
                 continue
@@ -234,7 +269,8 @@ class Monitor:
         Returns (point, value_to_store)."""
         cfg = config_store.load()
         if not self.state['db']['connected']:
-            raise WriteRejected('database', 'The database is not connected')
+            raise WriteRejected('database', 'The MQTT broker is not connected' if cfg.get('data_source') == 'mqtt'
+                                else 'The database is not connected')
         p = self.state['points'].get(f'{gateway_id}:{point_id}')
         lg = self.state['loggers'].get(gateway_id)
         if p is None or lg is None:
@@ -244,6 +280,8 @@ class Monitor:
         if not p['writable']:
             raise WriteRejected('not_writable', f"Point '{p['point_name']}' is not writable "
                                                 f"(enable Writable on the logger)")
+        if cfg.get('data_source') == 'mqtt' and self.link.is_pending(gateway_id, point_id):
+            raise WriteRejected('busy', 'A write to this point is still waiting for the logger')
         if cfg.get('require_logger_online_for_writes', True) and not lg['online']:
             raise WriteRejected('offline', f"Logger '{lg['name']}' is offline; write not sent")
         if p['is_bool']:
@@ -277,6 +315,17 @@ class Monitor:
                            gateway_id=gateway_id, username=username)
             raise
         label = f"{p['logger_name']} / {p['device_name']} / {p['point_name']}"
+        if config_store.load().get('data_source') == 'mqtt':
+            try:
+                self.link.request_write(gateway_id, point_id, v, source, username, label)
+            except WriteRejected as e:
+                self.log_event('warning', 'write', f'Write of {v:g} to {label} rejected [{source}]: {e}',
+                               gateway_id=gateway_id, username=username)
+                raise
+            self.log_event('info', 'write', f'Write of {v:g} to {label} sent to the logger [{source}]',
+                           gateway_id=gateway_id, username=username)
+            self.refresh_now()
+            return f'Write of {v:g} sent; waiting for the logger to confirm it'
         status = f"PENDING {v:g} ({source}{' ' + username if username else ''})"
         try:
             ok = self.remote.request_write(gateway_id, point_id, v, status)

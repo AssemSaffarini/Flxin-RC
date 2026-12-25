@@ -37,6 +37,14 @@ apt-get install -y -q python3 python3-venv python3-pip curl ca-certificates ipro
 if [ "${RC_SKIP_POSTGRES:-0}" != 1 ]; then
     apt-get install -y -q postgresql
 fi
+# MQTT broker: Flxin RC runs its own mosquitto process, so the system service is not needed
+if ! dpkg -s mosquitto >/dev/null 2>&1; then
+    apt-get install -y -q mosquitto
+    systemctl disable --now mosquitto || true
+elif systemctl is-active --quiet mosquitto; then
+    echo "NOTE: a mosquitto service already runs on this PC. If it uses port 1883 or 9001, the MQTT connection of"
+    echo "      Flxin RC cannot start. If you do not need it: systemctl disable --now mosquitto"
+fi
 
 say "Copying the application to $APP_DIR"
 mkdir -p "$APP_DIR" "$DATA_DIR" "$ENV_DIR"

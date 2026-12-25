@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}Logger Connection{% endblock %}
+{% block content %}
+<h3 class="mb-3">Logger Connection</h3>
+<div class="card">
+    <div class="card-header">How the loggers connect to Flxin RC</div>
+    <div class="card-body">
+        <p class="text-muted small">Only one is active at a time. The OPC UA server, the Modbus server and this web page take their values from
+            the selected one. OPC and Modbus addresses stay the same. Set each logger to the same choice.</p>
+        <div class="row g-3">
+            <div class="col-md-6"><label class="border rounded p-3 h-100 d-block" for="src-database">
+                <span class="form-check"><input class="form-check-input" type="radio" name="source" id="src-database" value="database" {% if source != 'mqtt' %}checked{% endif %}>
+                <span class="fw-semibold">Database</span> {% if source != 'mqtt' %}<span class="badge bg-success">Active</span>{% endif %}</span>
+                <span class="small text-muted d-block mt-1">Through the shared PostgreSQL. Values and writes move at every heartbeat of the logger.</span></label></div>
+            <div class="col-md-6"><label class="border rounded p-3 h-100 d-block" for="src-mqtt">
+                <span class="form-check"><input class="form-check-input" type="radio" name="source" id="src-mqtt" value="mqtt" {% if source == 'mqtt' %}checked{% endif %}>
+                <span class="fw-semibold">MQTT</span> {% if source == 'mqtt' %}<span class="badge bg-success">Active</span>{% endif %}</span>
+                <span class="small text-muted d-block mt-1">Changes and writes are sent at once. The broker runs in Flxin RC; no database is needed for live values.</span></label></div>
+        </div>
+        <div class="form-check mt-3"><input class="form-check-input" type="checkbox" id="copy-loggers" checked>
+            <label class="form-check-label" for="copy-loggers">Copy the registered loggers to the new connection</label></div>
+        <button class="btn btn-primary mt-3" id="src-save" disabled><i class="bi bi-arrow-left-right"></i> Change connection</button>
+        <div id="src-result" class="mt-3" role="status" aria-live="polite"></div>
+    </div>
+</div>
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center"><span>MQTT broker</span><span class="badge bg-secondary" id="mq-state">-</span></div>
+    <div class="card-body small">
+        <div>Address for loggers:
+            {% if mqtt_address %}<code>{{ mqtt_address }}</code>, port 443, path <code>/mqtt</code>, TLS on
+            {% else %}<span class="text-danger">not published yet.</span> Turn on <b>Also publish MQTT for loggers</b> on the <a href="{{ url_for('remote_access') }}">Remote Access</a> page.{% endif %}</div>
+        <div class="text-danger mt-1" id="mq-error"></div>
+        <button class="btn btn-sm btn-outline-secondary mt-2" id="mq-log-btn"><i class="bi bi-journal-text"></i> Broker log</button>
+        <pre class="bg-light border rounded p-2 mt-2 d-none" id="mq-log" style="max-height:300px;overflow:auto;white-space:pre-wrap"></pre>
+    </div>
+</div>
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center"><span>Logger logins for MQTT</span>
+        {% if source == 'mqtt' %}<a class="btn btn-sm btn-dark" href="{{ url_for('dashboard') }}"><i class="bi bi-plus-lg"></i> Register on the Loggers page</a>{% endif %}</div>
+    <div class="table-responsive"><table class="table table-sm align-middle mb-0">
+        <thead><tr><th>Logger</th><th>Gateway ID</th><th>Status</th><th>Password</th><th></th></tr></thead>
+        <tbody>{% for l in loggers %}
+            <tr><td>{{ l.name or l.gateway_id }}</td><td class="mono">{{ l.gateway_id }}</td><td data-online="{{ l.gateway_id }}">-</td>
+                <td>{% if l.password_hash %}Set {{ l.password_set_at.strftime('%Y-%m-%d %H:%M') if l.password_set_at }}{% else %}<span class="text-danger">None, cannot connect</span>{% endif %}</td>
+                <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-primary" data-pw="{{ l.gateway_id }}" data-has="{{ 1 if l.password_hash else 0 }}"><i class="bi bi-key"></i> {{ 'New password' if l.password_hash else 'Create password' }}</button>
+                    {% if l.password_hash %}<button class="btn btn-sm btn-outline-danger" data-revoke="{{ l.gateway_id }}">Revoke</button>{% endif %}</td></tr>
+        {% else %}<tr><td colspan="5" class="text-muted">No loggers yet. {% if source == 'mqtt' %}Register one on the Loggers page.{% else %}They are copied or registered after you change to MQTT.{% endif %}</td></tr>{% endfor %}</tbody>
+    </table></div>
+</div>
+<div class="modal fade" id="pwModal" tabindex="-1" data-bs-backdrop="static" aria-labelledby="pw-title" aria-hidden="true"><div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header"><h5 class="modal-title" id="pw-title">Enter this on the logger</h5></div>
+    <div class="modal-body"><p class="small">On the logger open <b>Flxin RC Connection</b>, choose <b>MQTT</b> and enter:</p>
+        <table class="table table-sm"><tr><th>Address</th><td class="mono" id="pw-host"></td></tr><tr><th>Port</th><td class="mono">443</td></tr>
+            <tr><th>Gateway ID</th><td class="mono" id="pw-gid"></td></tr><tr><th>Password</th><td class="mono" id="pw-value" style="word-break:break-all"></td></tr></table>
+        <div class="alert alert-warning small mb-0">Copy the password now. It is shown only once.</div></div>
+    <div class="modal-footer"><button class="btn btn-outline-secondary" id="pw-copy"><i class="bi bi-clipboard"></i> Copy password</button>
+        <button class="btn btn-primary" id="pw-done">Done</button></div>
+</div></div></div>
+{% endblock %}
+{% block scripts %}
+<script>
+const SOURCE = {{ source|tojson }}, SETUP = {{ setup|tojson }};
+const el = id => document.getElementById(id);
+const post = (url, body) => fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN}, body: JSON.stringify(body)}).then(r => r.json());
+const chosen = () => document.querySelector('[name=source]:checked').value;
+document.querySelectorAll('[name=source]').forEach(r => r.addEventListener('change', () => el('src-save').disabled = chosen() === SOURCE));
+el('src-save').addEventListener('click', () => {
+    const s = chosen(), name = s === 'mqtt' ? 'MQTT' : 'Database';
+    if (!confirm('Change to ' + name + '?\n\nSCADA gets no new values until the loggers are set to ' + name + ' too.')) return;
+    el('src-save').disabled = true;
+    el('src-result').innerHTML = '<span class="spinner-border spinner-border-sm"></span> Changing...';
+    post('{{ url_for("api_logger_source") }}', {source: s, copy_loggers: el('copy-loggers').checked}).then(r => {
+        if (!r.success) { el('src-save').disabled = false; el('src-result').innerHTML = '<div class="alert alert-danger mb-0">' + esc(r.error) + '</div>'; return; }
+        el('src-result').innerHTML = '<div class="alert alert-success mb-0">Changed to ' + name + '. ' + r.notes.map(esc).join(' ') + '</div>';
+        setTimeout(() => location.href = '{{ url_for("logger_connection") }}', 2500);
+    }).catch(e => { el('src-save').disabled = false; el('src-result').innerHTML = '<div class="alert alert-danger mb-0">' + esc(e) + '</div>'; });
+});
+let pwModal = null;
+function makePassword(gid) {
+    post('{{ url_for("api_mqtt_logger") }}', {gateway_id: gid, action: 'password'}).then(r => {
+        if (!r.success) { alert(r.error); return; }
+        el('pw-host').textContent = r.host || 'not published yet (Remote Access page)';
+        el('pw-gid').textContent = r.gateway_id; el('pw-value').textContent = r.password;
+        pwModal = pwModal || new bootstrap.Modal(el('pwModal')); pwModal.show();
+    }).catch(e => alert(e));
+}
+document.querySelectorAll('[data-pw]').forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.has === '1' && !confirm('Create a new password? The logger is disconnected until you enter it there.')) return;
+    makePassword(b.dataset.pw);
+}));
+document.querySelectorAll('[data-revoke]').forEach(b => b.addEventListener('click', () => {
+    if (confirm('Revoke this login? The logger is disconnected at once.'))
+        post('{{ url_for("api_mqtt_logger") }}', {gateway_id: b.dataset.revoke, action: 'revoke'}).then(r => r.success ? location.reload() : alert(r.error));
+}));
+el('pw-copy').addEventListener('click', () => {
+    const t = document.createElement('textarea'); t.value = el('pw-value').textContent; el('pwModal').appendChild(t); t.select();
+    document.execCommand('copy'); t.remove(); el('pw-copy').textContent = 'Copied';
+});
+el('pw-done').addEventListener('click', () => location.href = '{{ url_for("logger_connection") }}');
+el('mq-log-btn').addEventListener('click', () => { el('mq-log').classList.remove('d-none');
+    fetch('{{ url_for("api_mqtt_log") }}').then(r => r.json()).then(r => el('mq-log').textContent = r.log || '(empty)'); });
+function poll() {
+    fetch('{{ url_for("api_mqtt_status") }}').then(r => r.json()).then(s => {
+        const b = el('mq-state');
+        const [t, c] = !s.installed ? ['Not installed', 'bg-danger'] : !s.running ? ['Off', 'bg-secondary'] : s.connected ? ['Running', 'bg-success'] : ['Not connected', 'bg-danger'];
+        b.textContent = t; b.className = 'badge ' + c;
+        el('mq-error').textContent = s.running && s.error ? s.error : '';
+        document.querySelectorAll('[data-online]').forEach(td => { const l = s.loggers[td.dataset.online];
+            td.innerHTML = !l ? '<span class="text-muted">-</span>' : l.online ? '<span class="dot dot-on"></span>Online' : '<span class="dot dot-off"></span>Offline'; });
+    }).catch(() => {});
+}
+poll(); setInterval(poll, 3000);
+if (SETUP) { history.replaceState(null, '', '{{ url_for("logger_connection") }}');
+    const b = [...document.querySelectorAll('[data-pw]')].find(x => x.dataset.pw === SETUP); if (b && b.dataset.has === '0') makePassword(SETUP); }
+</script>
+{% endblock %}

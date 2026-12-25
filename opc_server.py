@@ -18,6 +18,7 @@ its next heartbeat and WriteStatus shows the result. Writes require an OPC usern
 """
 import queue
 import threading
+import time
 
 from opcua import Server, ua
 
@@ -91,6 +92,9 @@ class RCOpcServer:
         self._point_meta = {}      # point key -> (logger name, device folder id, point browse name, is_bool, writable)
         self._setpoints = {}       # Setpoint NodeId -> (gateway_id, point_id)
         self._logger_names = {}    # gateway_id -> name its node was created with
+        self._last = {}            # node key -> value last set
+        self._full_at = 0.0        # when every node was last refreshed
+        self._full = True
         self._queue = queue.Queue()
         self._worker = None
         monitor.listeners.append(self.sync)
@@ -115,7 +119,7 @@ class RCOpcServer:
                 if not _AUTH['username']:
                     srv.user_manager.allow_remote_admin = True
                 self.idx = srv.register_namespace(opc_cfg.get('namespace_uri') or 'urn:flxin:rc')
-                self._nodes.clear(); self._point_meta.clear(); self._setpoints.clear(); self._logger_names.clear()
+                self._nodes.clear(); self._point_meta.clear(); self._setpoints.clear(); self._logger_names.clear(); self._last.clear(); self._full_at = 0.0
                 root = srv.get_objects_node().add_folder(self._nid('FlxinRC'), self._qn('FlxinRC'))
                 self._nodes['FlxinRC'] = root
                 self._nodes['rc.DatabaseConnected'] = root.add_variable(
@@ -146,7 +150,7 @@ class RCOpcServer:
                 self.server = None
                 self.log_event('info', 'opc', 'OPC UA server stopped')
             self.status.update(running=False)
-            self._nodes.clear(); self._point_meta.clear(); self._setpoints.clear(); self._logger_names.clear()
+            self._nodes.clear(); self._point_meta.clear(); self._setpoints.clear(); self._logger_names.clear(); self._last.clear(); self._full_at = 0.0
 
     # ---------------- helpers ----------------
     def _nid(self, s):
@@ -159,6 +163,10 @@ class RCOpcServer:
         node = self._nodes.get(key)
         if node is None or value is None:
             return
+        # MQTT refreshes several times a second: between full refreshes only touch what changed
+        if not self._full and self._last.get(key) == value:
+            return
+        self._last[key] = value
         try:
             node.set_value(ua.Variant(value, vtype))
         except Exception:
@@ -177,6 +185,7 @@ class RCOpcServer:
                 self._point_meta.pop(k, None)
         for k in [k for k in self._nodes if k == prefix or k.startswith(prefix + '.')]:
             self._nodes.pop(k, None)
+            self._last.pop(k, None)
         for nid in [n for n, v in self._setpoints.items() if f'{v[0]}.{v[1]}' == prefix or str(v[0]) == prefix]:
             self._setpoints.pop(nid, None)
 
@@ -186,6 +195,9 @@ class RCOpcServer:
             if self.server is None:
                 return
             root = self._nodes['FlxinRC']
+            self._full = time.monotonic() - self._full_at >= 4
+            if self._full:
+                self._full_at = time.monotonic()
             self._set('rc.DatabaseConnected', bool(state['db']['connected']), ua.VariantType.Boolean)
             loggers, points = state['loggers'], state['points']
 
@@ -307,6 +319,7 @@ class RCOpcServer:
                     except WriteRejected as e:
                         code = {'unknown': ua.StatusCodes.BadNodeIdUnknown, 'invalid': ua.StatusCodes.BadOutOfRange,
                                 'offline': ua.StatusCodes.BadNoCommunication,
+                                'busy': ua.StatusCodes.BadInvalidState,
                                 'database': ua.StatusCodes.BadNoCommunication}.get(e.kind, ua.StatusCodes.BadNotWritable)
                         msg = str(e)
                 if code is not None:
@@ -343,8 +356,8 @@ class RCOpcServer:
             gid, pid, value, user = self._queue.get()
             key = f'{gid}.{pid}.WriteStatus'
             try:
+                self._set(key, f'PENDING {value}', ua.VariantType.String)     # first: over MQTT the answer is fast
                 self.monitor.submit_write(gid, pid, value, source='OPC UA', username=user)
-                self._set(key, f'PENDING {value}', ua.VariantType.String)
             except WriteRejected as e:
                 self._set(key, f'REJECTED: {e}', ua.VariantType.String)
             except Exception as e:

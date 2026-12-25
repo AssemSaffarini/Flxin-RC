@@ -49,7 +49,7 @@
         </div>
     </div>
     <div class="card-body small">
-        <p class="text-muted mb-2">Every point in <code>live_points</code> gets its Modbus address automatically, the same points as the OPC
+        <p class="text-muted mb-2">Every point of the registered loggers gets its Modbus address automatically, the same points as the OPC
             server. An address never changes once given, even when other points are added or removed.
             Values are 32-bit floats in two registers; boolean points are also coils.</p>
         <div id="mb-stopped" class="alert alert-warning py-2 d-none">The Modbus server is not running: these are the addresses the
@@ -85,7 +85,7 @@
             <li><code>n</code> is the point's slot number. Holding register 0 is 40001 in 1-based SCADA notation.</li>
             <li>Reading an address with no point returns exception 02 (illegal address). A point with no value yet reads NaN.</li>
             <li>A write is checked like a web or OPC write (point writable, logger online). A refused write returns exception 03
-                (illegal value) and is listed in the Event Log. Accepted writes reach the device at the logger's next heartbeat.</li>
+                (illegal value) and is listed in the Event Log. Over a database connection, accepted writes reach the device at the logger's next heartbeat; over MQTT, straight away.</li>
             <li>Write a float with one FC16 write of both registers. Two FC06 writes also work if both arrive within 5 seconds.</li>
         </ul>
     </div>
@@ -96,8 +96,7 @@
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
         <div class="modal-body">
             <p class="mb-1 fw-semibold" id="mb-w-label"></p>
-            <p class="small text-muted">Current value: <span id="mb-w-current"></span>. The logger applies the value at its next
-                heartbeat, writes it to the device and reports the result in the Write column.</p>
+            <p class="small text-muted">Current value: <span id="mb-w-current"></span>. The logger writes it to the device and reports the result in the Write column.</p>
             <div id="mb-w-num"><label class="form-label" for="mb-w-value">New value</label>
                 <input class="form-control" type="number" step="any" id="mb-w-value"></div>
             <div id="mb-w-bool" class="d-none"><label class="form-label" for="mb-w-boolval">New value</label>
@@ -140,7 +139,7 @@ function mbRender() {
         '<td>' + mbAddr(r.hr + '-' + (r.hr + 1), r.hr_1 + ' / ' + r.ir_1) + '</td>' +
         '<td>' + (r.coil == null ? '<span class="text-muted">-</span>' : mbAddr(r.coil, r.coil_1 + ' / ' + r.di_1)) + '</td>' +
         '<td>' + mbWriteCell(r) + '</td></tr>').join('')
-        : '<tr><td colspan="9" class="text-muted">' + (live.length ? 'No points match.' : 'No points yet. Points appear when a registered logger with Cloud Sync enabled publishes to live_points.') + '</td></tr>';
+        : '<tr><td colspan="9" class="text-muted">' + (live.length ? 'No points match.' : 'No points yet. Points appear when a registered logger connects.') + '</td></tr>';
     const unused = mbRows.length - live.length;
     document.getElementById('mb-release-form').classList.toggle('d-none', !unused);
     document.getElementById('mb-unused').textContent = unused + ' address(es) still reserved for deleted points.';

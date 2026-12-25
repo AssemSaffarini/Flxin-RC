@@ -59,7 +59,7 @@
         </div>
     </div>
     <div class="card-body small">
-        <p class="text-muted mb-2">Every point in <code>live_points</code> gets its OPC address automatically. New points appear here
+        <p class="text-muted mb-2">Every point of the registered loggers gets its OPC address automatically. New points appear here
             and in the OPC server within one refresh, and their addresses never change. Click an address to copy it.</p>
         <div id="opc-stopped" class="alert alert-warning py-2 d-none">The OPC UA server is not running: these are the addresses the
             points will have once it is started.</div>
@@ -102,8 +102,7 @@
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
         <div class="modal-body">
             <p class="mb-1 fw-semibold" id="opc-w-label"></p>
-            <p class="small text-muted">Current value: <span id="opc-w-current"></span>. The logger applies the value at its next
-                heartbeat, writes it to the device and reports the result in the Write column.</p>
+            <p class="small text-muted">Current value: <span id="opc-w-current"></span>. The logger writes it to the device and reports the result in the Write column.</p>
             <div id="opc-w-num"><label class="form-label" for="opc-w-value">New value</label>
                 <input class="form-control" type="number" step="any" id="opc-w-value"></div>
             <div id="opc-w-bool" class="d-none"><label class="form-label" for="opc-w-boolval">New value</label>
@@ -143,7 +142,7 @@ function opcRender() {
         (r.writable ? '<span class="badge bg-primary">Read/Write</span>' : '<span class="badge bg-secondary">Read</span>') + '</td>' +
         '<td class="text-end mono">' + opcVal(r, r.value) + '</td><td class="text-nowrap text-muted">' + esc(r.value_ts || '-') + '</td>' +
         '<td>' + addr(r.value_node) + '</td><td>' + addr(r.setpoint_node) + '</td><td>' + opcWriteCell(r) + '</td></tr>').join('')
-        : '<tr><td colspan="10" class="text-muted">' + (opcRows.length ? 'No points match.' : 'No points yet. Points appear when a registered logger with Cloud Sync enabled publishes to live_points.') + '</td></tr>';
+        : '<tr><td colspan="10" class="text-muted">' + (opcRows.length ? 'No points match.' : 'No points yet. Points appear when a registered logger connects.') + '</td></tr>';
 }
 function opcLoad() {
     fetch('{{ url_for("api_opc_points") }}').then(r => r.json()).then(d => {

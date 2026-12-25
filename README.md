@@ -1,8 +1,9 @@
 # Flxin RC (Flxin Remote Connect)
 
 Central PC software for Flxin DL101 loggers that have no fixed IP or VPN. Every logger
-connects out to one PostgreSQL database (for example through a Cloudflare Tunnel), publishes
-its live values there and picks up write requests. Flxin RC sits on the same database and gives:
+connects out, sends its live values and picks up write requests. There are two ways, and one is active
+at a time (*Settings > Logger Connection*): a shared PostgreSQL **database** (default), or **MQTT** through
+the Cloudflare Tunnel. Flxin RC gives:
 
 - a web GUI: live loggers, last sent / received times, point values, writes, event log;
 - database connection management (host, port, database, username, password or full connection string);
@@ -30,6 +31,31 @@ A write: Flxin RC (GUI or OPC) sets `value = X, rc_write = 1`. At its next heart
 reads the row first, writes X to the device, reads it back, then sets `rc_write = 0`,
 `value` = read-back and `write_status` = `OK ...` or `FAILED: reason`. While `rc_write = 1` the
 logger never overwrites the row.
+
+## Logger connection over MQTT
+
+```
+ DL101 logger --(wss, port 443)--> Cloudflare --tunnel--> mosquitto (run by Flxin RC) <-> Flxin RC
+```
+
+Changes and writes are sent at once instead of at every heartbeat, and no database is needed for live values.
+The OPC UA node ids and Modbus addresses are the same as in database mode.
+
+1. *Settings > Remote Access*: turn on **Also publish MQTT for loggers**, choose the subdomain (e.g. `mqtt`), Connect.
+   With a tunnel token, add the route `mqtt.yourdomain.com` -> `http://127.0.0.1:9001` in Cloudflare yourself.
+2. *Settings > Logger Connection*: change to **MQTT**. Registered loggers can be copied over.
+3. Press **Create password** for each logger and enter the address and password on the logger's
+   *Flxin RC Connection* page. The password is shown once. **Revoke** disconnects a logger at once.
+
+Good to know:
+
+- Until a logger is changed too, its points keep the last value and show the logger as offline.
+- A logger can only send its own data and read its own commands. The broker listens on 127.0.0.1 only.
+- A write that is older than 10 seconds when it arrives is refused by the logger, and Flxin RC never repeats a write.
+- The MQTT address must not be behind a Cloudflare Access login. If loggers cannot connect although the address
+  is right, check that Cloudflare Bot Fight Mode is off.
+- Ports: `mqtt.port` (1883) and `mqtt.ws_port` (9001) in `rc_config.json`.
+- Message format: [docs/mqtt_protocol.md](docs/mqtt_protocol.md).
 
 ## Install on a Linux PC (recommended for a dedicated PC)
 
@@ -133,6 +159,7 @@ Settings, the user database and the event log are stored in `instance/` (not in 
 - Optionally the built-in database is published too, on its own subdomain (a TCP route to
   `postgres:5432`, no Access login on it; the database password protects it). Publishing is refused
   while the password is still the default.
+- Optionally MQTT for the loggers is published on its own subdomain (see *Logger connection over MQTT*).
 - OPC UA clients still connect to the PC directly.
 
 The same feature exists on each Flxin DL101 logger (Remote Access page), so loggers and Flxin RC can

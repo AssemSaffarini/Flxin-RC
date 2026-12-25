@@ -56,8 +56,8 @@
         <div class="modal-header"><h5 class="modal-title">Write value</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
         <div class="modal-body">
             <p class="mb-1 fw-semibold" id="w-label"></p>
-            <p class="small text-muted">Current value: <span id="w-current"></span>. The logger applies the value at its next
-                heartbeat, writes it to the device and reports the result in Write status.</p>
+            <p class="small text-muted">Current value: <span id="w-current"></span>. The logger {% if rc_state.db.source != 'mqtt' %}picks the value up at its next
+                heartbeat, {% endif %}writes it to the device and reports the result in Write status.</p>
             <div id="w-num"><label class="form-label" for="w-value">New value</label>
                 <input class="form-control" type="number" step="any" id="w-value"></div>
             <div id="w-bool" class="d-none"><label class="form-label" for="w-boolval">New value</label>
@@ -89,9 +89,9 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="modal-header"><h5 class="modal-title">Remove logger</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
         <div class="modal-body">
-            <p>Unregister <strong>{{ lg.name }}</strong>? It will no longer be allowed to sync with this database.</p>
-            <div class="form-check"><input class="form-check-input" type="checkbox" id="purge" name="purge">
-                <label class="form-check-label" for="purge">Also delete its live values and heartbeat rows</label></div>
+            <p>Unregister <strong>{{ lg.name }}</strong>? It will no longer be allowed to connect to Flxin RC.</p>
+            {% if rc_state.db.source != 'mqtt' %}<div class="form-check"><input class="form-check-input" type="checkbox" id="purge" name="purge">
+                <label class="form-check-label" for="purge">Also delete its live values and heartbeat rows</label></div>{% endif %}
         </div>
         <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
             <button class="btn btn-danger" type="submit">Remove</button></div>
@@ -120,7 +120,7 @@ function refresh() {
         if (l) {
             const on = l.online && dbOk && !l.db_unreachable;
             document.getElementById('lg-dot').className = 'dot ' + (!dbOk ? 'dot-unk' : on ? 'dot-on' : 'dot-off');
-            document.getElementById('i-status').innerHTML = !dbOk ? '<span class="text-muted">Database offline</span>' :
+            document.getElementById('i-status').innerHTML = !dbOk ? '<span class="text-muted">' + (d.db.source === 'mqtt' ? 'MQTT' : 'Database') + ' offline</span>' :
                 !l.registered ? '<span class="text-muted">Not registered</span>' :
                 on ? '<span class="text-success">Online</span>' : '<span class="text-danger">Offline</span>';
             document.getElementById('i-status2').textContent = l.status ? 'Logger reports: ' + l.status : '';

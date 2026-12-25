@@ -49,8 +49,8 @@
             <div class="modal-header"><h5 class="modal-title">Register logger</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
             <div class="modal-body">
-                <p class="small text-muted">Only registered loggers may sync with the database. Find the Gateway ID on the
-                    logger under <strong>SQL Integration &gt; Cloud Sync</strong>.</p>
+                <p class="small text-muted">Only registered loggers may connect. Find the Gateway ID on the
+                    logger under <strong>Flxin RC Connection</strong>.{% if rc_state.db.source == 'mqtt' %} The next page creates its MQTT password.{% endif %}</p>
                 <div class="mb-3"><label class="form-label" for="gateway_id">Gateway ID</label>
                     <input class="form-control mono" id="gateway_id" name="gateway_id" required maxlength="64" pattern="[A-Za-z0-9_\-]+"></div>
                 <div class="mb-3"><label class="form-label" for="name">Name</label>
@@ -82,8 +82,9 @@ function refresh() {
         const alert = document.getElementById('db-alert');
         alert.classList.toggle('d-none', dbOk);
         if (!dbOk) alert.innerHTML = '<i class="bi bi-exclamation-triangle"></i> ' +
-            (s.db.connected ? 'Connected, but the database tables are not built yet.' : 'Database not connected: ' + esc(s.db.error)) +
-            {% if current_user.role == 'admin' %}' &middot; <a href="{{ url_for("database_settings") }}">' + (s.db.connected ? 'Build tables' : 'Database settings') + '</a>'{% else %}''{% endif %};
+            (s.db.source === 'mqtt' ? 'MQTT broker not connected: ' + esc(s.db.error) : s.db.connected ? 'Connected, but the database tables are not built yet.' : 'Database not connected: ' + esc(s.db.error)) +
+            {% if current_user.role == 'admin' %}(s.db.source === 'mqtt' ? ' &middot; <a href="{{ url_for("logger_connection") }}">Logger Connection</a>' :
+            ' &middot; <a href="{{ url_for("database_settings") }}">' + (s.db.connected ? 'Build tables' : 'Database settings') + '</a>'){% else %}''{% endif %};
         const L = s.loggers;
         document.getElementById('st-total').textContent = L.length;
         document.getElementById('st-online').textContent = L.filter(l => l.online && dbOk).length;
@@ -103,7 +104,7 @@ function refresh() {
             <td>${l.pending_writes ? '<span class="badge bg-warning text-dark">' + l.pending_writes + '</span>' : '0'}</td>
         </tr>`);
         document.getElementById('logger-rows').innerHTML = rows.length ? rows.join('') :
-            '<tr><td colspan="8" class="text-center text-muted py-4">No loggers yet. Register a logger with its Gateway ID, then enable Cloud Sync on the logger.</td></tr>';
+            '<tr><td colspan="8" class="text-center text-muted py-4">No loggers yet. Register a logger with its Gateway ID, then turn on the Flxin RC connection on the logger.</td></tr>';
     }).catch(() => {});
 }
 refresh();

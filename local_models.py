@@ -28,6 +28,17 @@ class User(UserMixin, db.Model):
         return self.role in ('admin', 'operator')
 
 
+class MqttLogger(db.Model):
+    """Loggers allowed to connect over MQTT (in database mode the `gateways` table has this role)."""
+    __tablename__ = 'mqtt_loggers'
+    gateway_id = db.Column(db.String(64), primary_key=True)
+    name = db.Column(db.String(255))
+    description = db.Column(db.String(255))
+    created_at = db.Column(db.DateTime, default=datetime.now)
+    password_hash = db.Column(db.String(255))         # mosquitto format; empty = cannot connect
+    password_set_at = db.Column(db.DateTime)
+
+
 class EventLog(db.Model):
     __tablename__ = 'event_log'
     id = db.Column(db.Integer, primary_key=True)

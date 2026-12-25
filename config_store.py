@@ -19,6 +19,9 @@ INSTANCE_DIR = os.environ.get('RC_INSTANCE_DIR') or os.path.join(BASE_DIR, 'inst
 CONFIG_PATH = os.path.join(INSTANCE_DIR, 'rc_config.json')
 
 DEFAULTS = {
+    # how the loggers reach Flxin RC: 'database' (shared PostgreSQL) or 'mqtt' (mqtt_link.py). Only one runs.
+    'data_source': 'database',
+    'mqtt': {'port': 1883, 'ws_port': 9001, 'ws_host': '127.0.0.1'},
     'db': {
         # 'builtin' = the PostgreSQL container that runs next to Flxin RC (docker compose),
         # 'custom'  = any other PostgreSQL (fields below or connection_string)
@@ -69,6 +72,8 @@ DEFAULTS = {
         'access_enabled': False, 'access_emails': '', 'access_app_id': '', 'access_policy_id': '',
         # publish the built-in PostgreSQL on its own subdomain (loggers use cloudflared access tcp)
         'db_enabled': False, 'db_subdomain': 'db', 'db_hostname': '', 'db_dns_record_id': '',
+        # publish the MQTT broker (WebSockets) for the loggers
+        'mqtt_enabled': False, 'mqtt_subdomain': 'mqtt', 'mqtt_hostname': '', 'mqtt_dns_record_id': '',
         'install_id': '',           # random id so the tunnel name is unique per RC install
         'connected_at': '', 'last_error': '',
     },

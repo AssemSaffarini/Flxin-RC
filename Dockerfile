@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # tzdata so the TZ variable works (logger timestamps are local time)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tzdata \
+    && apt-get install -y --no-install-recommends tzdata mosquitto \
     && apt-get clean
 
 # cloudflared for Remote Access (Cloudflare Tunnel); Flxin RC runs it itself, see cloudflare_tunnel.py

@@ -19,9 +19,10 @@ from flask_wtf.csrf import CSRFError, CSRFProtect
 
 import cloudflare_tunnel
 import config_store
-from local_models import EventLog, User, db
+from local_models import EventLog, MqttLogger, User, db
 from monitor import Monitor, WriteRejected
 from modbus_server import RCModbusServer
+import mqtt_link as mqtt_link_mod
 import net_config
 from opc_server import RCOpcServer
 from remote_db import RemoteDB, TablesNotReady
@@ -85,6 +86,16 @@ def log_event(level, category, message, gateway_id=None, username=None):
 
 remote = RemoteDB()
 monitor = Monitor(remote, log_event)
+
+
+def _mqtt_users():
+    with app.app_context():
+        return {r.gateway_id: {'name': r.name, 'description': r.description, 'created_at': r.created_at,
+                               'password_hash': r.password_hash} for r in MqttLogger.query.all()}
+
+
+mqtt_link = mqtt_link_mod.MqttLink(log_event, monitor.refresh_now, _mqtt_users)
+monitor.link = mqtt_link
 opc = RCOpcServer(monitor, log_event)
 modbus = RCModbusServer(monitor, log_event)
 net_changer = net_config.NetworkChanger(log_event)
@@ -245,10 +256,15 @@ def add_logger():
     gid = (request.form.get('gateway_id') or '').strip()
     name = (request.form.get('name') or '').strip() or gid
     desc = (request.form.get('description') or '').strip()
-    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', gid) or '.' in gid:
-        flash('Gateway ID: up to 64 letters, digits, _ or - (copy it from the logger: SQL Integration > Cloud Sync)', 'danger')
+    if not _check_gateway_id(gid):
+        flash('Gateway ID: up to 64 letters, digits, _ or - (copy it from the logger: Flxin RC Connection page)', 'danger')
         return redirect(url_for('dashboard'))
     try:
+        if _mqtt_mode():
+            _mqtt_add_logger(gid, name, desc)
+            mqtt_link.reload_users()
+            log_event('info', 'logger', f"Logger '{name}' ({gid}) registered", gateway_id=gid, username=current_user.username)
+            return redirect(url_for('logger_connection', setup=gid))
         remote.add_gateway(gid, name, desc, datetime.now().replace(microsecond=0))
         log_event('info', 'logger', f"Logger '{name}' ({gid}) registered", gateway_id=gid, username=current_user.username)
         flash(f"Logger '{name}' registered. It starts syncing at its next heartbeat.", 'success')
@@ -267,7 +283,14 @@ def edit_logger(gateway_id):
     name = (request.form.get('name') or '').strip() or gateway_id
     desc = (request.form.get('description') or '').strip()
     try:
-        remote.update_gateway(gateway_id, name, desc)
+        if _mqtt_mode():
+            lg = db.session.get(MqttLogger, gateway_id)
+            if lg:
+                lg.name, lg.description = name, desc
+                db.session.commit()
+                mqtt_link.reload_users()
+        else:
+            remote.update_gateway(gateway_id, name, desc)
         log_event('info', 'logger', f"Logger {gateway_id} renamed to '{name}'", gateway_id=gateway_id, username=current_user.username)
         flash('Logger updated', 'success')
         monitor.refresh_now()
@@ -282,10 +305,15 @@ def edit_logger(gateway_id):
 def delete_logger(gateway_id):
     purge = request.form.get('purge') == 'on'
     try:
-        remote.delete_gateway(gateway_id, purge_data=purge)
+        if _mqtt_mode():
+            MqttLogger.query.filter_by(gateway_id=gateway_id).delete()
+            db.session.commit()
+            mqtt_link.reload_users()
+        else:
+            remote.delete_gateway(gateway_id, purge_data=purge)
         log_event('warning', 'logger', f"Logger {gateway_id} unregistered{' and its data deleted' if purge else ''}",
                   gateway_id=gateway_id, username=current_user.username)
-        flash('Logger removed. It can no longer sync with this database.', 'success')
+        flash('Logger removed. It can no longer connect to Flxin RC.', 'success')
         monitor.refresh_now()
     except Exception as e:
         flash(f'Database error: {str(e).splitlines()[0]}', 'danger')
@@ -321,7 +349,7 @@ def api_write():
                                    source='Web', username=current_user.username)
         return jsonify({'success': True, 'message': msg})
     except WriteRejected as e:
-        code = {'unknown': 404, 'invalid': 400, 'offline': 409, 'database': 503}.get(e.kind, 403)
+        code = {'unknown': 404, 'invalid': 400, 'offline': 409, 'busy': 409, 'database': 503}.get(e.kind, 403)
         return jsonify({'success': False, 'error': str(e)}), code
     except (TypeError, ValueError):
         return jsonify({'success': False, 'error': 'gateway_id, point_id and value are required'}), 400
@@ -532,6 +560,147 @@ def database_tables():
         return jsonify({'success': False, 'error': msg})
 
 
+# ---------------------------------------------------------------- logger connection (database or MQTT)
+_switch_lock = threading.Lock()
+
+
+def _mqtt_mode():
+    return config_store.load().get('data_source') == 'mqtt'
+
+
+def _mqtt_address():
+    ra = config_store.load()['remote_access']
+    return ra.get('mqtt_hostname') if ra.get('mqtt_enabled') else ''
+
+
+def _check_gateway_id(gid):
+    # "rc" is a topic of Flxin RC itself
+    return bool(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', gid)) and gid.lower() != 'rc'
+
+
+def _mqtt_add_logger(gid, name, desc):
+    if db.session.get(MqttLogger, gid):
+        raise ValueError(f'Logger {gid} is already registered')
+    db.session.add(MqttLogger(gateway_id=gid, name=name, description=desc))
+    db.session.commit()
+
+
+@app.route('/settings/logger-connection')
+@login_required
+@role_required('admin')
+def logger_connection():
+    return render_template('logger_connection.html', source=config_store.load()['data_source'],
+                           mqtt_status=mqtt_link.status(), mqtt_address=_mqtt_address(),
+                           setup=request.args.get('setup') or '',
+                           loggers=MqttLogger.query.order_by(MqttLogger.name).all())
+
+
+@app.route('/api/logger-connection/source', methods=['POST'])
+@login_required
+@role_required('admin')
+def api_logger_source():
+    p = request.get_json(silent=True) or {}
+    new = p.get('source')
+    if new not in ('database', 'mqtt'):
+        return jsonify({'success': False, 'error': 'Choose database or mqtt'}), 400
+    if not _switch_lock.acquire(blocking=False):
+        return jsonify({'success': False, 'error': 'A change is already running'}), 409
+    try:
+        old = config_store.load()['data_source']
+        if new == old:
+            return jsonify({'success': True, 'notes': ['Already selected']})
+        if any(x['rc_write'] for x in monitor.state['points'].values()):
+            return jsonify({'success': False, 'error': 'Some writes are still waiting for a logger. Try again when '
+                                                       'they are finished.'}), 409
+        if new == 'mqtt' and not mqtt_link_mod.mosquitto_path():
+            return jsonify({'success': False, 'error': 'The MQTT broker (mosquitto) is not installed. Docker: rebuild '
+                                                       'the image. Linux PC: run install.sh again.'}), 400
+        known = [(g, l['name'], l['description']) for g, l in monitor.state['loggers'].items() if l['registered']]
+        notes = []
+        if p.get('copy_loggers') and new == 'mqtt':
+            n = 0
+            for gid, name, desc in known:
+                if _check_gateway_id(gid) and not db.session.get(MqttLogger, gid):
+                    _mqtt_add_logger(gid, name, desc)
+                    n += 1
+            notes.append(f'{n} logger(s) copied from the database. Create a password for each one.' if n else
+                         'No new loggers to copy from the database.')
+
+        def change():
+            config_store.update(None, {'data_source': new})
+            try:
+                if new == 'mqtt':
+                    mqtt_link.start(config_store.load()['mqtt'])
+                else:
+                    mqtt_link.stop()
+            except Exception:
+                config_store.update(None, {'data_source': old})
+                raise
+        monitor.switch(change)
+        if p.get('copy_loggers') and new == 'database':
+            n = 0
+            for gid, name, desc in known:
+                try:
+                    remote.add_gateway(gid, name, desc, datetime.now().replace(microsecond=0))
+                    n += 1
+                except ValueError:
+                    pass                        # already registered there
+                except Exception as e:
+                    notes.append(f'Loggers could not be copied to the database: {str(e).splitlines()[0][:200]}')
+                    break
+            if n:
+                notes.append(f'{n} logger(s) copied to the database.')
+        log_event('warning', 'system', f"Logger connection changed from {old} to {new}", username=current_user.username)
+        return jsonify({'success': True, 'notes': notes})
+    except Exception as e:
+        log_event('error', 'system', f'Changing the logger connection failed: {e}', username=current_user.username)
+        return jsonify({'success': False, 'error': str(e)[:300]}), 500
+    finally:
+        _switch_lock.release()
+
+
+@app.route('/api/mqtt/status')
+@login_required
+@role_required('admin')
+def api_mqtt_status():
+    st = monitor.state['loggers'] if _mqtt_mode() else {}
+    return jsonify(dict(mqtt_link.status(), source=config_store.load()['data_source'], address=_mqtt_address(),
+                        loggers={g: {'online': l['online'], 'last_seen': l['last_seen'], 'points': l['points']}
+                                 for g, l in st.items()}))
+
+
+@app.route('/api/mqtt/log')
+@login_required
+@role_required('admin')
+def api_mqtt_log():
+    return jsonify({'log': mqtt_link.broker.log()})
+
+
+@app.route('/api/mqtt/loggers', methods=['POST'])
+@login_required
+@role_required('admin')
+def api_mqtt_logger():
+    """action: password (new one, returned once) | revoke"""
+    p = request.get_json(silent=True) or {}
+    lg = db.session.get(MqttLogger, str(p.get('gateway_id') or ''))
+    if lg is None:
+        return jsonify({'success': False, 'error': 'Logger not found'}), 404
+    out = {'success': True}
+    if p.get('action') == 'password':
+        out['password'] = mqtt_link_mod.new_password()
+        lg.password_hash, lg.password_set_at = mqtt_link_mod.hash_password(out['password']), datetime.now()
+        what = 'new MQTT password created'
+    elif p.get('action') == 'revoke':
+        lg.password_hash, lg.password_set_at = None, None
+        what = 'MQTT login revoked'
+    else:
+        return jsonify({'success': False, 'error': 'Unknown action'}), 400
+    db.session.commit()
+    mqtt_link.reload_users()
+    log_event('warning', 'auth', f"Logger '{lg.name}': {what}", gateway_id=lg.gateway_id, username=current_user.username)
+    return jsonify(dict(out, gateway_id=lg.gateway_id, name=lg.name, host=_mqtt_address(), port=443, path='/mqtt'))
+
+
 # ---------------------------------------------------------------- remote access (Cloudflare Tunnel)
 tunnel = cloudflare_tunnel.TunnelProcess(lambda level, msg: log_event(level, 'system', msg))
 _ra_lock = threading.Lock()
@@ -616,7 +785,7 @@ def _ra_start_tunnel(job, token):
 def _ra_run_connect(form, username):
     api_mode = form['mode'] == 'api'
     names = (['Check API token and domain', 'Create or reuse the tunnel', 'Point the tunnel at Flxin RC',
-              'Create the DNS record', 'Publish the database for loggers', 'Set up the login (Cloudflare Access)',
+              'Create the DNS record', 'Publish the database for loggers', 'Publish MQTT for loggers', 'Set up the login (Cloudflare Access)',
               'Check cloudflared',
               'Start the tunnel', 'Wait for the tunnel to connect'] if api_mode else
              ['Check the tunnel token', 'Check cloudflared', 'Start the tunnel', 'Wait for the tunnel to connect'])
@@ -675,6 +844,10 @@ def _ra_connect_api(job, form):
     routes = [(hostname, ra['local_service'])]
     if db_host:
         routes.append((db_host, form['db_service']))
+    mqtt_host = f"{form['mqtt_subdomain']}.{form['domain']}" if form['mqtt_enabled'] else ''
+    mqtt_service = f"http://127.0.0.1:{int(config_store.load()['mqtt'].get('ws_port') or 9001)}"
+    if mqtt_host:
+        routes.append((mqtt_host, mqtt_service))
     api.put_tunnel_config(account_id, ra['tunnel_id'], routes)
     job.detail('; '.join(f'{h} → {svc}' for h, svc in routes))
 
@@ -718,6 +891,9 @@ def _ra_connect_api(job, form):
         job.detail('Not published', 'skipped')
 
     job.next()
+    ra = _ra_publish_mqtt(job, api, zone, ra, form, mqtt_host, target)
+
+    job.next()
     if form['access_enabled']:
         label = f"Flxin RC {form['subdomain']}"
         app_id = ra.get('access_app_id')
@@ -743,6 +919,37 @@ def _ra_connect_api(job, form):
     job.detail(f"Tunnel {st.get('status', 'connected')}, {len(st.get('connections') or []) or tunnel.connections} connection(s)")
 
 
+def _ra_publish_mqtt(job, api, zone, ra, form, host, target):
+    cm = cloudflare_tunnel
+    old_host = ra.get('mqtt_hostname') if ra.get('mqtt_enabled') else ''
+    if old_host and old_host != host and ra.get('zone_id'):
+        try:
+            old = api.find_dns(ra['zone_id'], old_host)
+            if old and old.get('content') == target:
+                api.delete_dns(ra['zone_id'], old['id'])
+        except cm.CloudflareError:
+            pass
+    if not host:
+        job.detail('Not published', 'skipped')
+        return _ra_save(mqtt_enabled=False, mqtt_hostname='', mqtt_dns_record_id='')
+    rec = api.find_dns(zone['id'], host)
+    if rec and rec.get('content') != target and not form['replace_dns']:
+        raise cm.CloudflareError(f"{host} already exists in DNS ({rec.get('type')} → {rec.get('content')}). "
+                                 'Choose another MQTT subdomain, or tick "Replace an existing DNS record".')
+    rec = api.upsert_cname(zone['id'], host, target, rec['id'] if rec else None, comment='Flxin RC MQTT')
+    ra = _ra_save(mqtt_enabled=True, mqtt_subdomain=form['mqtt_subdomain'], mqtt_hostname=host, mqtt_dns_record_id=rec['id'])
+    text = f'Loggers connect to {host}, port 443.'
+    try:      # loggers cannot pass a Cloudflare login page
+        blocker = api.find_access_app(ra['account_id'], host) or api.find_access_app(ra['account_id'], '*.' + form['domain'])
+        if blocker:
+            text += (f" WARNING: the Cloudflare Access application '{blocker.get('name')}' also covers this address and "
+                     'will block the loggers. Exclude it in Zero Trust → Access controls → Applications.')
+    except cm.CloudflareError:
+        pass
+    job.detail(text)
+    return ra
+
+
 def _ra_remove_access(api, ra):
     for key, fn in (('access_app_id', api.delete_access_app), ('access_policy_id', api.delete_access_policy)):
         if ra.get(key):
@@ -756,6 +963,7 @@ def _ra_remove_access(api, ra):
 def _ra_connect_token(job, form):
     job.next()
     info = form['token_info']
+    _ra_save(mqtt_enabled=bool(form['mqtt_host']), mqtt_hostname=form['mqtt_host'], mqtt_dns_record_id='')
     _ra_save(mode='token', tunnel_token=form['tunnel_token'], tunnel_id=info['t'], account_id=info['a'],
              tunnel_name='', hostname=form['public_url'], local_service=form['local_service'])
     job.detail(f"Tunnel {info['t']}")
@@ -781,7 +989,7 @@ def _ra_run_remove(username):
             _ra_remove_access(api, ra)
             job.next()
             removed = []
-            for h in (ra.get('hostname'), ra.get('db_hostname')):
+            for h in (ra.get('hostname'), ra.get('db_hostname'), ra.get('mqtt_hostname')):
                 r_ = api.find_dns(ra['zone_id'], h) if ra.get('zone_id') and h else None
                 if r_ and r_.get('content') == f"{ra['tunnel_id']}.cfargotunnel.com":
                     api.delete_dns(ra['zone_id'], r_['id'])
@@ -805,7 +1013,8 @@ def _ra_run_remove(username):
             job.next(); job.detail('Managed in the Cloudflare dashboard', 'skipped')
             job.next(); job.detail('Delete the tunnel in Cloudflare: Networking → Tunnels', 'skipped')
         _ra_save(enabled=False, tunnel_id='', tunnel_token='', tunnel_name='', dns_record_id='',
-                 db_enabled=False, db_hostname='', db_dns_record_id='', connected_at='', last_error='')
+                 db_enabled=False, db_hostname='', db_dns_record_id='',
+                 mqtt_enabled=False, mqtt_hostname='', mqtt_dns_record_id='', connected_at='', last_error='')
         job.finish(True)
         log_event('info', 'system', f"Remote access removed ({ra.get('hostname') or ''})", username=username)
     except Exception as e:
@@ -863,12 +1072,20 @@ def remote_access_connect():
                 if form['db_subdomain'] == form['subdomain']:
                     raise ValueError('The database needs a different subdomain from the web page')
                 form['db_service'] = f"tcp://{b['host']}:{int(b.get('port') or 5432)}"
+            form['mqtt_enabled'] = bool(p.get('mqtt_enabled'))
+            if form['mqtt_enabled']:
+                form['mqtt_subdomain'] = cm.clean_subdomain(p.get('mqtt_subdomain') or 'mqtt')
+                if form['mqtt_subdomain'] in (form['subdomain'], form.get('db_subdomain')):
+                    raise ValueError('MQTT needs a subdomain of its own, different from the web page and the database')
         else:
             raw = (p.get('tunnel_token') or '').strip()
             if not raw and ra.get('mode') == 'token':
                 raw = ra.get('tunnel_token') or ''
             form['tunnel_token'], form['token_info'] = cm.decode_tunnel_token(raw)
             form['public_url'] = re.sub(r'^https?://', '', (p.get('public_url') or '').strip()).strip('/')
+            form['mqtt_host'] = re.sub(r'^(https?|wss?)://', '', (p.get('mqtt_host') or '').strip().lower()).split('/')[0]
+            if form['mqtt_host'] and not re.fullmatch(r'[a-z0-9-]+(\.[a-z0-9-]+)+', form['mqtt_host']):
+                raise ValueError('The MQTT address must look like mqtt.yourdomain.com')
     except ValueError as e:
         return jsonify({'success': False, 'error': str(e)}), 400
     threading.Thread(target=_ra_run_connect, args=(form, current_user.username), daemon=True).start()
@@ -906,6 +1123,7 @@ def remote_access_status():
            'tunnel_name': ra.get('tunnel_name') or ra.get('tunnel_id') or '',
            'access_enabled': bool(ra.get('access_enabled') and ra.get('access_app_id')),
            'db_hostname': ra.get('db_hostname') if ra.get('db_enabled') and ra.get('tunnel_token') else '',
+           'mqtt_hostname': ra.get('mqtt_hostname') if ra.get('mqtt_enabled') and ra.get('tunnel_token') else '',
            'connected_at': ra.get('connected_at') or '', 'last_error': ra.get('last_error') or '',
            'tunnel_status': None, 'connections': []}
     if ra['mode'] == 'api' and ra.get('api_token') and ra.get('account_id') and ra.get('tunnel_id'):
@@ -1054,6 +1272,11 @@ def api_modbus_points():
 @login_required
 @role_required('admin')
 def modbus_release():
+    st = monitor.state
+    if not st['db']['connected'] or (_mqtt_mode() and any(not l['points'] for l in st['loggers'].values())):
+        flash('Not now: the point list is incomplete (connection down, or a logger that has not sent its points yet). '
+              'Releasing now could give away addresses that are still in use.', 'danger')
+        return redirect(url_for('modbus_settings'))
     n = modbus.release_unused()
     log_event('info', 'modbus', f'Modbus: released {n} address(es) of deleted points', username=current_user.username)
     flash(f'Released {n} address(es) of points that no longer exist' if n else 'No unused addresses', 'success')
@@ -1193,6 +1416,11 @@ def start_services():
     if not os.path.exists(config_store.CONFIG_PATH):
         config_store.save(cfg)
     log_event('info', 'system', f'{APP_FULL_NAME} {APP_VERSION} started')
+    if cfg.get('data_source') == 'mqtt':
+        try:
+            mqtt_link.start(cfg['mqtt'])
+        except Exception as e:
+            log_event('error', 'mqtt', f'The MQTT link could not start: {e}')
     monitor.tick()                 # first snapshot before the OPC server builds its nodes
     monitor.start()
     opc.start(cfg['opc'])

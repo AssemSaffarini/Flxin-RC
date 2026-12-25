@@ -10,3 +10,4 @@ cryptography>=42.0
 waitress>=3.0
 pymodbus==3.5.4
 PyYAML>=6.0
+paho-mqtt==2.1.0
